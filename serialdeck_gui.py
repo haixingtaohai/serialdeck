@@ -6,6 +6,7 @@ serialdeck_gui.py -- SerialDeck 串口副屏仪表盘的图形控制台（tkinte
   * 实时预览 1920x440 渲染结果（不插屏也能看）
   * 选择串口 / 旋转 / 帧率 / JPEG 画质，一键开始 / 停止推屏
   * 发送校准测试卡、保存单帧 PNG
+  * 监听 Windows 系统通知：有通知时副屏整屏显示通知内容 4 秒再恢复面板（可关闭）
   * 底部日志与帧数 / 帧率 / 流量统计
   * 关闭窗口后驻留系统托盘，托盘菜单可显示窗口 / 开始停止推屏 / 退出
 
@@ -354,6 +355,322 @@ class WinTrayIcon:
             pass
 
 
+# ---------------------------------------------------------------- 系统通知
+# Windows 通知弹出时，UIA 会抛出「窗口打开」事件：
+#   * 元素类名 FlexibleToastView（通知气泡本体）
+#   * 元素类名 Windows.UI.Core.CoreWindow、标题为“新通知”/“New notification”
+# 这里用纯 ctypes 实现 IUIAutomationEventHandler，不引入额外依赖。
+_UIA_WINDOW_OPENED = 20016
+_UIA_NAME = 23
+_UIA_AUTOMATION_ID = 29
+_UIA_CLASS_NAME = 30
+_UIA_TEXT_CONTROL = 50020
+_UIA_E_NOINTERFACE = -2147467262
+
+_CLSID_CUIAUTOMATION = "{FF48DBA4-60EF-4201-AA87-54103EEF594E}"
+_IID_IUIAUTOMATION = "{30CBE57D-D9D0-452A-AB13-7AC5AC4825EE}"
+_IID_IUIAUTOMATION_EVENT_HANDLER = "{146C3C17-F12E-4E22-8C27-F894B9B79C69}"
+_IID_IUNKNOWN = "{00000000-0000-0000-C000-000000000046}"
+
+_NOTIFY_TITLES = frozenset({
+    "新通知", "New notification", "新しい通知", "새 알림",
+    "Neue Benachrichtigung", "Nouvelle notification", "Nueva notificación",
+    "Nuova notifica", "Nova notificação", "Новое уведомление",
+    "Yeni bildirim", "Nieuwe melding", "Nowe powiadomienie",
+})
+
+_HRESULT = ctypes.c_long
+_UIA_EVENT_CB = ctypes.WINFUNCTYPE(_HRESULT, ctypes.c_void_p,
+                                   ctypes.c_void_p, ctypes.c_int)
+_UIA_QI_CB = ctypes.WINFUNCTYPE(_HRESULT, ctypes.c_void_p,
+                                ctypes.POINTER(_GUID),
+                                ctypes.POINTER(ctypes.c_void_p))
+_UIA_ADDREF_CB = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)
+_UIA_BSTR_CB = ctypes.WINFUNCTYPE(_HRESULT, ctypes.c_void_p,
+                                  ctypes.POINTER(ctypes.c_void_p))
+_UIA_GET_ROOT_CB = ctypes.WINFUNCTYPE(_HRESULT, ctypes.c_void_p,
+                                      ctypes.POINTER(ctypes.c_void_p))
+_UIA_ADD_EVENT_CB = ctypes.WINFUNCTYPE(
+    _HRESULT, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, ctypes.c_int,
+    ctypes.c_void_p, ctypes.c_void_p)
+_UIA_REMOVE_EVENT_CB = ctypes.WINFUNCTYPE(
+    _HRESULT, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p,
+    ctypes.c_void_p)
+_UIA_RELEASE_CB = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)
+_UIA_INT_CB = ctypes.WINFUNCTYPE(_HRESULT, ctypes.c_void_p,
+                                 ctypes.POINTER(ctypes.c_int))
+_UIA_FIND_ALL_CB = ctypes.WINFUNCTYPE(
+    _HRESULT, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_void_p))
+_UIA_GET_ELEMENT_CB = ctypes.WINFUNCTYPE(
+    _HRESULT, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
+_UIA_CREATE_TRUE_CB = ctypes.WINFUNCTYPE(
+    _HRESULT, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+
+
+def _make_guid(text: str) -> _GUID:
+    g = _GUID()
+    ctypes.windll.ole32.CLSIDFromString(ctypes.c_wchar_p(text),
+                                        ctypes.byref(g))
+    return g
+
+
+def _same_guid(a: _GUID, b: _GUID) -> bool:
+    size = ctypes.sizeof(_GUID)
+    return ctypes.string_at(ctypes.byref(a), size) == \
+        ctypes.string_at(ctypes.byref(b), size)
+
+
+def _uia_text(element, index: int) -> str:
+    """读取 IUIAutomationElement 的字符串属性（BSTR）。"""
+    try:
+        vtbl = ctypes.cast(element, ctypes.POINTER(
+            ctypes.POINTER(ctypes.c_void_p))).contents
+        get = _UIA_BSTR_CB(vtbl[index])
+        out = ctypes.c_void_p()
+        if get(element, ctypes.byref(out)) != 0 or not out.value:
+            return ""
+        text = ctypes.wstring_at(out.value)
+        ctypes.windll.oleaut32.SysFreeString(out)
+        return text
+    except Exception:
+        return ""
+
+
+def _uia_release(obj) -> None:
+    try:
+        vtbl = ctypes.cast(obj, ctypes.POINTER(
+            ctypes.POINTER(ctypes.c_void_p))).contents
+        _UIA_RELEASE_CB(vtbl[2])(obj)
+    except Exception:
+        pass
+
+
+class WinNotificationWatcher:
+    """监听 Windows 系统通知，收到通知时调用 on_notify。"""
+
+    def __init__(self, on_notify) -> None:
+        self._on_notify = on_notify
+        self.ok = False
+        self._ready = threading.Event()
+        self._stopped = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._com_ready = False
+        self._uia = ctypes.c_void_p()
+        self._uia_vtbl = None
+        self._root = ctypes.c_void_p()
+        self._handler_ptr: int | None = None
+        self._added = False
+        self._refs = 1
+        self._condition = ctypes.c_void_p()
+        self._callbacks = []
+        self._clsid = _make_guid(_CLSID_CUIAUTOMATION)
+        self._iid = _make_guid(_IID_IUIAUTOMATION)
+        self._iid_handler = _make_guid(_IID_IUIAUTOMATION_EVENT_HANDLER)
+        self._iid_unknown = _make_guid(_IID_IUNKNOWN)
+
+    def start(self) -> bool:
+        if self._thread is not None:
+            return self.ok
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name="SerialDeckNotify")
+        self._thread.start()
+        return self._ready.wait(3.0) and self.ok
+
+    def stop(self) -> None:
+        self._stopped.set()
+        if self._thread is not None:
+            self._thread.join(1.0)
+
+    # -------------------------------------------------------- COM 事件处理
+    def _build_handler(self) -> None:
+        self._qi = _UIA_QI_CB(self._query_interface)
+        self._addref = _UIA_ADDREF_CB(self._add_ref)
+        self._release = _UIA_ADDREF_CB(self._release_obj)
+        self._event = _UIA_EVENT_CB(self._handle_event)
+        self._callbacks = [self._qi, self._addref, self._release, self._event]
+        vtbl = (ctypes.c_void_p * 4)()
+        vtbl[0] = ctypes.cast(self._qi, ctypes.c_void_p)
+        vtbl[1] = ctypes.cast(self._addref, ctypes.c_void_p)
+        vtbl[2] = ctypes.cast(self._release, ctypes.c_void_p)
+        vtbl[3] = ctypes.cast(self._event, ctypes.c_void_p)
+        self._vtable = vtbl
+        obj = (ctypes.c_void_p * 4)()
+        obj[0] = ctypes.cast(vtbl, ctypes.c_void_p).value
+        self._object = obj
+        self._handler_ptr = ctypes.addressof(obj)
+
+    def _query_interface(self, this, riid, ppv):
+        wanted = riid.contents
+        if _same_guid(wanted, self._iid_unknown) or \
+                _same_guid(wanted, self._iid_handler):
+            if ppv:
+                ppv[0] = this
+                self._refs += 1
+            return 0
+        if ppv:
+            ppv[0] = None
+        return _UIA_E_NOINTERFACE
+
+    def _add_ref(self, this):
+        self._refs += 1
+        return self._refs
+
+    def _release_obj(self, this):
+        self._refs -= 1
+        return self._refs
+
+    def _handle_event(self, this, sender, event_id):
+        try:
+            if event_id != _UIA_WINDOW_OPENED or not sender:
+                return 0
+            cls = _uia_text(sender, _UIA_CLASS_NAME)
+            payload = None
+            if "ToastView" in cls:
+                payload = self._extract_payload(sender)
+            elif cls == "Windows.UI.Core.CoreWindow" and \
+                    _uia_text(sender, _UIA_NAME) in _NOTIFY_TITLES:
+                payload = {}
+            if payload is not None:
+                self._on_notify(payload)
+        except Exception:
+            pass
+        return 0
+
+    def _extract_payload(self, sender) -> dict:
+        """从通知气泡的文本子项里取出应用名、标题、正文。"""
+        info = {"app": "", "title": "", "body": ""}
+        if not self._condition.value:
+            return self._fallback_payload(sender)
+        arr = ctypes.c_void_p()
+        try:
+            vtbl = ctypes.cast(sender, ctypes.POINTER(
+                ctypes.POINTER(ctypes.c_void_p))).contents
+            find_all = _UIA_FIND_ALL_CB(vtbl[6])
+            if find_all(sender, 4, self._condition,
+                        ctypes.byref(arr)) != 0 or not arr.value:
+                return self._fallback_payload(sender)
+            avtbl = ctypes.cast(arr, ctypes.POINTER(
+                ctypes.POINTER(ctypes.c_void_p))).contents
+            length = ctypes.c_int()
+            _UIA_INT_CB(avtbl[3])(arr, ctypes.byref(length))
+            extras = []
+            for i in range(max(0, length.value)):
+                child = ctypes.c_void_p()
+                if _UIA_GET_ELEMENT_CB(avtbl[4])(
+                        arr, i, ctypes.byref(child)) != 0 or not child.value:
+                    continue
+                try:
+                    cv = ctypes.cast(child, ctypes.POINTER(
+                        ctypes.POINTER(ctypes.c_void_p))).contents
+                    ctype = ctypes.c_int()
+                    _UIA_INT_CB(cv[21])(child, ctypes.byref(ctype))
+                    if ctype.value != _UIA_TEXT_CONTROL:
+                        continue
+                    name = _uia_text(child, _UIA_NAME)
+                    if not name:
+                        continue
+                    aid = _uia_text(child, _UIA_AUTOMATION_ID)
+                    if aid == "SenderName":
+                        info["app"] = name
+                    elif aid == "Title":
+                        info["title"] = name
+                    elif aid == "MessageText":
+                        info["body"] = f"{info['body']}\n{name}".strip()
+                    else:
+                        extras.append(name)
+                finally:
+                    _uia_release(child)
+            if not info["title"] and extras:
+                info["title"] = extras[0]
+            if not info["body"] and len(extras) > 1:
+                info["body"] = "\n".join(extras[1:])
+        except Exception:
+            pass
+        finally:
+            if arr.value:
+                _uia_release(arr)
+        if not (info["app"] or info["title"] or info["body"]):
+            return self._fallback_payload(sender)
+        return info
+
+    def _fallback_payload(self, sender) -> dict:
+        name = _uia_text(sender, _UIA_NAME)
+        return {"app": "", "title": "系统通知", "body": name}
+
+    # ------------------------------------------------------------- 线程
+    def _run(self) -> None:
+        ole32 = ctypes.windll.ole32
+        try:
+            ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+            ole32.CoCreateInstance.argtypes = [
+                ctypes.POINTER(_GUID), ctypes.c_void_p, wintypes.DWORD,
+                ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)]
+            ole32.CoCreateInstance.restype = _HRESULT
+            if ole32.CoInitializeEx(None, 0) < 0:   # MTA：回调走 COM 线程
+                return
+            self._com_ready = True
+
+            if ole32.CoCreateInstance(
+                    ctypes.byref(self._clsid), None, 1,
+                    ctypes.byref(self._iid),
+                    ctypes.byref(self._uia)) != 0 or not self._uia.value:
+                return
+            self._uia_vtbl = ctypes.cast(
+                self._uia, ctypes.POINTER(
+                    ctypes.POINTER(ctypes.c_void_p))).contents
+            get_root = _UIA_GET_ROOT_CB(self._uia_vtbl[5])
+            if get_root(self._uia, ctypes.byref(self._root)) != 0 \
+                    or not self._root.value:
+                return
+
+            condition = ctypes.c_void_p()
+            create_true = _UIA_CREATE_TRUE_CB(self._uia_vtbl[21])
+            if create_true(self._uia, ctypes.byref(condition)) == 0 \
+                    and condition.value:
+                self._condition = condition
+
+            self._build_handler()
+            add = _UIA_ADD_EVENT_CB(self._uia_vtbl[32])
+            if add(self._uia, _UIA_WINDOW_OPENED, self._root, 7, None,
+                   self._handler_ptr) != 0:
+                return
+            self._added = True
+            self.ok = True
+        except Exception:
+            self.ok = False
+        finally:
+            self._ready.set()
+
+        if not self.ok:
+            self._teardown()
+            return
+        self._stopped.wait()
+        self._teardown()
+
+    def _teardown(self) -> None:
+        if self._added and self._uia_vtbl:
+            try:
+                remove = _UIA_REMOVE_EVENT_CB(self._uia_vtbl[33])
+                remove(self._uia, _UIA_WINDOW_OPENED, self._root,
+                       self._handler_ptr)
+            except Exception:
+                pass
+            self._added = False
+        if self._condition.value:
+            _uia_release(self._condition)
+            self._condition = ctypes.c_void_p()
+        for ptr in (self._root, self._uia):
+            if ptr:
+                _uia_release(ptr)
+        if self._com_ready:
+            try:
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                pass
+            self._com_ready = False
+
+
 def create_tray_icon() -> str:
     """生成托盘用 .ico（深色圆角 + 三根数据柱），不依赖外部图片。"""
     img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
@@ -392,6 +709,10 @@ class SerialDeckGui:
         self.last_img: Image.Image | None = None
         self.photo = None
         self.tray: WinTrayIcon | None = None
+        self.notify_watcher: WinNotificationWatcher | None = None
+        self.notify_enabled = True
+        self._notice_until = 0.0
+        self._notification: dict | None = None
         self.hidden = False
         self._quitting = False
 
@@ -547,6 +868,14 @@ class SerialDeckGui:
             disabledforeground=FAINT, highlightthickness=0, bd=0,
             font=(UI_FONT, 9))
         self.preview_chk.pack(anchor="w", pady=(10, 0))
+        self.notify_var = tk.BooleanVar(value=True)
+        self.notify_chk = tk.Checkbutton(
+            body, text="系统通知时整屏显示 4 秒", variable=self.notify_var,
+            command=self._toggle_notify, bg=CARD, fg=DIM,
+            activebackground=CARD, activeforeground=TEXT, selectcolor=FIELD,
+            disabledforeground=FAINT, highlightthickness=0, bd=0,
+            font=(UI_FONT, 9))
+        self.notify_chk.pack(anchor="w", pady=(6, 0))
 
     def _build_right(self, parent) -> None:
         # -- 预览 --
@@ -639,6 +968,7 @@ class SerialDeckGui:
         self.preview_thread.start()
 
         self._refresh_ports(announce=True)
+        self._setup_notifier()
         self._append_log("控制台已就绪：检测到屏幕后会自动开始推屏。", "ok")
         self._sync_controls()
         self._refresh_status()
@@ -653,6 +983,136 @@ class SerialDeckGui:
             return
         self._append_log("自动开始推屏。", "info")
         self._start_stream()
+
+    # ------------------------------------------------------------ 通知联动
+    def _setup_notifier(self) -> None:
+        try:
+            watcher = WinNotificationWatcher(self._on_notification)
+        except Exception as exc:
+            self._append_log(f"系统通知监听初始化失败：{exc}", "warn")
+            return
+        if watcher.start():
+            self.notify_watcher = watcher
+            self._append_log(
+                "系统通知监听已启用：收到通知后整屏显示通知内容 4 秒（可在“操作”里关闭）。",
+                "dim")
+        else:
+            self._append_log("系统通知监听不可用（UIA 初始化失败）。", "warn")
+
+    def _on_notification(self, payload: dict) -> None:
+        """监听线程回调：在副屏整屏展示通知内容 4 秒。"""
+        if not self.notify_enabled:
+            return
+        if not self.streaming:
+            self.log("检测到系统通知（推屏未运行，忽略）。", "dim")
+            return
+        now = time.time()
+        current = self._notification or {}
+        has_content = bool(payload.get("title") or payload.get("body"))
+        if now < self._notice_until:      # 正在展示：只更新内容，不重复计时
+            if has_content and payload != current:
+                self._notification = payload
+                if current.get("title") or current.get("body"):
+                    self._notice_until = now + 4.0
+                    self.log("收到新的系统通知：重新计时 4 秒。", "info")
+            return
+        self._notification = payload
+        self._notice_until = now + 4.0
+        self.log("检测到系统通知：整屏显示通知内容 4 秒。", "info")
+
+    def _toggle_notify(self) -> None:
+        self.notify_enabled = bool(self.notify_var.get())
+        if self.notify_enabled:
+            if self.notify_watcher is None:
+                self._append_log("通知监听未就绪，开关暂不生效。", "warn")
+            else:
+                self._append_log("系统通知联动已开启。", "info")
+        else:
+            self._append_log("系统通知联动已关闭。", "dim")
+
+    def _notification_frame(self, info: dict) -> Image.Image:
+        """把通知内容渲染成整屏 1920x440 画面。"""
+        w, h = vd.BASE_W, vd.BASE_H
+        img = Image.new("RGB", (w, h), vd.BG)
+        d = ImageDraw.Draw(img)
+        d.rectangle((0, 0, 14, h - 1), fill=vd.CYAN)
+        self._draw_bell(d, w - 260, h // 2, 360,
+                        vd.blend(vd.CYAN, vd.BG, 0.10), 10)
+        self._draw_bell(d, 112, h // 2, 104, vd.CYAN, 5)
+
+        app = (info.get("app") or "").strip() or "Windows"
+        title = (info.get("title") or "").strip() or "系统通知"
+        body = (info.get("body") or "").strip() or "收到一条新的 Windows 通知"
+
+        tx = 222
+        max_w = w - tx - 96
+        title_f = vd.F(54, bold=True)
+        body_f = vd.F(29)
+        title_lines = self._wrap_text(d, title, title_f, max_w, 2)
+        body_lines = self._wrap_text(d, body, body_f, max_w, 3)
+
+        meta_h, title_lh, body_lh = 30, 64, 40
+        total = meta_h + 10 + len(title_lines) * title_lh
+        if body_lines:
+            total += 12 + len(body_lines) * body_lh
+        y = max(48.0, (h - total) / 2)
+        meta_y = y + meta_h / 2
+        d.text((tx, meta_y), f"{app}   ·   系统通知",
+               font=vd.F(24, bold=True), fill=vd.DIM, anchor="lm")
+        d.text((w - 72, meta_y), datetime.now().strftime("%H:%M"),
+               font=vd.NUM(38), fill=vd.FAINT, anchor="rm")
+
+        y += meta_h + 10
+        for line in title_lines:
+            d.text((tx, y), line, font=title_f, fill=vd.TEXT, anchor="lt")
+            y += title_lh
+        if body_lines:
+            y += 12
+            for line in body_lines:
+                d.text((tx, y), line, font=body_f, fill=vd.DIM, anchor="lt")
+                y += body_lh
+        return img
+
+    @staticmethod
+    def _wrap_text(d, text: str, font, max_w: int, max_lines: int) -> list[str]:
+        """中英文混排的逐字换行，超出时末尾省略号。"""
+        text = " ".join(str(text).replace("\r", " ").split())
+        lines, cur, idx = [], "", 0
+        while idx < len(text):
+            ch = text[idx]
+            if d.textlength(cur + ch, font=font) <= max_w or not cur:
+                cur += ch
+                idx += 1
+                continue
+            lines.append(cur.rstrip())
+            if len(lines) >= max_lines:
+                break
+            cur = ""
+        if len(lines) < max_lines and cur.strip():
+            lines.append(cur.rstrip())
+        if len(lines) >= max_lines and idx < len(text):
+            last = lines[-1]
+            while last and d.textlength(last + "…", font=font) > max_w:
+                last = last[:-1]
+            lines[-1] = (last + "…") if last else "…"
+        return lines
+
+    @staticmethod
+    def _draw_bell(d, cx: float, cy: float, size: float, color, lw: int) -> None:
+        """矢量铃铛图标。"""
+        r = size / 2
+        d.arc((cx - r, cy - r, cx + r, cy + r * 0.55), 180, 360,
+              fill=color, width=lw)
+        d.line((cx - r, cy - r * 0.2, cx - r * 1.3, cy + r * 0.62),
+               fill=color, width=lw)
+        d.line((cx + r, cy - r * 0.2, cx + r * 1.3, cy + r * 0.62),
+               fill=color, width=lw)
+        d.line((cx - r * 1.42, cy + r * 0.62, cx + r * 1.42, cy + r * 0.62),
+               fill=color, width=lw)
+        d.ellipse((cx - r * 0.19, cy + r * 0.58, cx + r * 0.19,
+                   cy + r * 0.96), outline=color, width=lw)
+        d.arc((cx - r * 0.24, cy - r * 1.3, cx + r * 0.24, cy - r * 0.88),
+              180, 360, fill=color, width=lw)
 
     # ------------------------------------------------------------ 状态
     def _refresh_status(self) -> None:
@@ -686,6 +1146,7 @@ class SerialDeckGui:
         self.fps_spin.configure(state=st(ok and not busy))
         self.quality_spin.configure(state=st(ok and not busy))
         self.preview_chk.configure(state=st(ok and not running))
+        self.notify_chk.configure(state=st(_IMPORT_ERROR is None))
 
     # ------------------------------------------------------------ 串口
     def _refresh_ports(self, announce: bool = True) -> None:
@@ -745,6 +1206,8 @@ class SerialDeckGui:
 
         self._stream_port = port
         self.streaming = True
+        self._notice_until = 0.0
+        self._notification = None
         self.send_stop = threading.Event()
         self._reset_stats()
         self._sync_controls()
@@ -775,7 +1238,10 @@ class SerialDeckGui:
             period = 1.0 / fps
             while not self.send_stop.is_set():
                 t = time.perf_counter()
-                img = self.dash.render(self.sampler.get())
+                if time.time() < self._notice_until:
+                    img = self._notification_frame(self._notification or {})
+                else:
+                    img = self.dash.render(self.sampler.get())
                 ms = vd.send_frame(disp, img, rotate, quality)
                 n += 1
                 now = time.time()
@@ -792,6 +1258,8 @@ class SerialDeckGui:
         except Exception as exc:
             self.log(f"推屏中断：{exc}", "err")
         finally:
+            self._notice_until = 0.0
+            self._notification = None
             try:
                 disp.close()
             except Exception:
@@ -1049,6 +1517,11 @@ class SerialDeckGui:
             pass
         if self.sampler is not None:
             self.sampler.stop()
+        if self.notify_watcher is not None:
+            try:
+                self.notify_watcher.stop()
+            except Exception:
+                pass
         if self.tray is not None:
             try:
                 self.tray.stop()
