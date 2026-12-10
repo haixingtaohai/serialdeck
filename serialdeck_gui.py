@@ -19,6 +19,8 @@ Usage
 from __future__ import annotations
 
 import ctypes
+import json
+import os
 import queue
 import tempfile
 import threading
@@ -29,28 +31,31 @@ from pathlib import Path
 
 import psutil
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, font as tkfont, messagebox, ttk
 
 from PIL import Image, ImageDraw, ImageTk
 
 APP_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = (Path(os.getenv("APPDATA") or Path.home())
+               / "SerialDeck" / "config.json")
 
-# ---- palette（与仪表盘一致）----
-BG = "#080B12"
-CARD = "#0D1119"
-EDGE = "#1C2733"
-FIELD = "#0A0F17"
-TEXT = "#E2EBF5"
-DIM = "#7C8DA0"
-FAINT = "#4A5A6C"
-CYAN = "#22D3EE"
-GREEN = "#34D399"
-AMBER = "#FBBF24"
-RED = "#F87171"
-VIOLET = "#A78BFA"
-
+# ---- 原生 ttk 界面的辅助配色（只用于文字与日志标签）----
 UI_FONT = "Microsoft YaHei UI"
 MONO_FONT = "Consolas"
+MUTED = "#5F5F5F"
+STATUS_IDLE = "#6B6B6B"
+STATUS_OK = "#0F7B0F"
+STATUS_BUSY = "#9D5D00"
+STATUS_PREVIEW = "#005FB8"
+STATUS_ERROR = "#C42B1C"
+LOG_COLORS = {
+    "stamp": "#8A8A8A",
+    "dim": "#555555",
+    "ok": "#0F7B0F",
+    "warn": "#9D5D00",
+    "err": "#C42B1C",
+    "info": "#005FB8",
+}
 
 # 缺依赖时不让 GUI 直接退出，而是把错误显示在窗口里
 _IMPORT_ERROR: str | None = None
@@ -71,40 +76,24 @@ def human_bytes(n: float) -> str:
     return f"{n:.1f} GB"
 
 
-def make_button(parent, text, command, *, bg="#141C27", fg=TEXT,
-                hover="#1E2937", font_size=10, bold=False, pady=7):
-    btn = tk.Button(
-        parent, text=text, command=command, bg=bg, fg=fg,
-        activebackground=hover, activeforeground=fg,
-        disabledforeground=FAINT, relief="flat", bd=0, highlightthickness=0,
-        cursor="hand2", padx=10, pady=pady,
-        font=(UI_FONT, font_size, "bold" if bold else "normal"),
-    )
-
-    def on_enter(_e):
-        if btn["state"] != "disabled":
-            btn.configure(bg=hover)
-
-    def on_leave(_e):
-        if btn["state"] != "disabled":
-            btn.configure(bg=bg)
-
-    btn.bind("<Enter>", on_enter)
-    btn.bind("<Leave>", on_leave)
-    return btn
+# ---------------------------------------------------------------- 配置持久化
+def load_config() -> dict:
+    """读取 %APPDATA%/SerialDeck/config.json，缺失或损坏时返回空配置。"""
+    try:
+        with CONFIG_PATH.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
-def make_card(parent, title, accent):
-    """带彩色标题条的卡片，返回 (外框, 标题行, 内容区)。"""
-    outer = tk.Frame(parent, bg=CARD, highlightbackground=EDGE, highlightthickness=1)
-    head = tk.Frame(outer, bg=CARD)
-    head.pack(fill="x", padx=12, pady=(10, 8))
-    tk.Frame(head, bg=accent, width=3, height=13).pack(side="left")
-    tk.Label(head, text=title, bg=CARD, fg=TEXT,
-             font=(UI_FONT, 10, "bold")).pack(side="left", padx=(7, 0))
-    body = tk.Frame(outer, bg=CARD)
-    body.pack(fill="both", expand=True, padx=12, pady=(0, 12))
-    return outer, head, body
+def write_config(data: dict) -> None:
+    """先写临时文件再替换，避免中途退出留下半个 JSON。"""
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_PATH.with_suffix(".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    tmp.replace(CONFIG_PATH)
 
 
 # ---------------------------------------------------------------- 系统托盘
@@ -698,6 +687,10 @@ class SerialDeckGui:
         self.dash = None
         self.disp = None
 
+        self.config = load_config()
+        self._saved_port = str(self.config.get("port") or "").strip()
+        self._detected_devices: list[str] = []
+
         self.streaming = False
         self.calibrating = False
         self._stream_port = ""
@@ -710,7 +703,7 @@ class SerialDeckGui:
         self.photo = None
         self.tray: WinTrayIcon | None = None
         self.notify_watcher: WinNotificationWatcher | None = None
-        self.notify_enabled = True
+        self.notify_enabled = self.config.get("notify", True) is not False
         self._notice_until = 0.0
         self._notification: dict | None = None
         self.hidden = False
@@ -729,59 +722,54 @@ class SerialDeckGui:
     def _build_ui(self) -> None:
         r = self.root
         r.title("SerialDeck 串口副屏控制台")
-        r.configure(bg=BG)
-        r.minsize(1000, 700)
-        self._center(1180, 800)
+        r.minsize(940, 660)
+        self._center(1160, 780)
 
         style = ttk.Style(r)
-        try:
-            style.theme_use("clam")
-        except tk.TclError:
-            pass
-        style.configure(
-            "SerialDeck.TCombobox",
-            fieldbackground=FIELD, background="#141C27", foreground=TEXT,
-            arrowcolor=DIM, bordercolor=EDGE, lightcolor=EDGE, darkcolor=EDGE,
-            padding=4,
-        )
-        style.map(
-            "SerialDeck.TCombobox",
-            fieldbackground=[("readonly", FIELD), ("disabled", CARD)],
-            foreground=[("readonly", TEXT), ("disabled", FAINT)],
-            selectbackground=[("readonly", FIELD)],
-            selectforeground=[("readonly", TEXT)],
-            arrowcolor=[("disabled", FAINT)],
-        )
-        r.option_add("*TCombobox*Listbox.background", FIELD)
-        r.option_add("*TCombobox*Listbox.foreground", TEXT)
-        r.option_add("*TCombobox*Listbox.selectBackground", "#1C2733")
-        r.option_add("*TCombobox*Listbox.selectForeground", CYAN)
+        # 系统原生主题（Windows 10/11 为 vista），不可用时逐级回退
+        for theme in ("vista", "winnative", "xpnative", "default"):
+            if theme in style.theme_names():
+                try:
+                    style.theme_use(theme)
+                    break
+                except tk.TclError:
+                    continue
+
+        for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont"):
+            try:
+                tkfont.nametofont(name).configure(family=UI_FONT, size=10)
+            except tk.TclError:
+                pass
+        style.configure("Title.TLabel", font=(UI_FONT, 14, "bold"))
+        style.configure("Subtitle.TLabel", font=(UI_FONT, 9), foreground=MUTED)
+        style.configure("Status.TLabel", font=(UI_FONT, 10, "bold"))
+        style.configure("StatCaption.TLabel", font=(UI_FONT, 9),
+                        foreground=MUTED)
+        style.configure("StatValue.TLabel", font=(MONO_FONT, 13, "bold"))
+        style.configure("Accent.TButton", font=(UI_FONT, 11, "bold"))
+        style.configure("TLabelframe.Label", font=(UI_FONT, 10, "bold"))
 
         # ---- 顶栏 ----
-        header = tk.Frame(r, bg="#0A0E15")
+        header = ttk.Frame(r, padding=(16, 8, 16, 6))
         header.pack(fill="x")
-        hrow = tk.Frame(header, bg="#0A0E15")
-        hrow.pack(fill="x", padx=18, pady=13)
-        tk.Label(hrow, text="SERIALDECK", bg="#0A0E15", fg=CYAN,
-                 font=(UI_FONT, 17, "bold")).pack(side="left")
-        tk.Label(hrow, text="副屏控制台", bg="#0A0E15", fg=TEXT,
-                 font=(UI_FONT, 12, "bold")).pack(side="left", padx=(10, 0))
-        tk.Label(hrow, text="1920 × 440  ·  USB-CDC", bg="#0A0E15", fg=FAINT,
-                 font=(UI_FONT, 9)).pack(side="left", padx=(12, 0))
-        self.status_label = tk.Label(
-            hrow, text="○ 空闲", bg="#101826", fg=FAINT,
-            font=(UI_FONT, 9, "bold"), padx=12, pady=5)
+        ttk.Label(header, text="SerialDeck 串口副屏控制台",
+                  style="Title.TLabel").pack(side="left")
+        ttk.Label(header, text="1920 × 440 · USB-CDC",
+                  style="Subtitle.TLabel").pack(side="left", padx=(10, 0))
+        self.status_label = ttk.Label(header, text="空闲",
+                                      style="Status.TLabel",
+                                      foreground=STATUS_IDLE)
         self.status_label.pack(side="right")
-        tk.Frame(r, bg=EDGE, height=1).pack(fill="x")
+        ttk.Separator(r, orient="horizontal").pack(fill="x")
 
         # ---- 主体 ----
-        main = tk.Frame(r, bg=BG)
-        main.pack(fill="both", expand=True, padx=14, pady=14)
+        main = ttk.Frame(r, padding=(14, 10, 14, 12))
+        main.pack(fill="both", expand=True)
 
-        left = tk.Frame(main, bg=BG, width=336)
+        left = ttk.Frame(main, width=330)
         left.pack(side="left", fill="y")
         left.pack_propagate(False)
-        right = tk.Frame(main, bg=BG)
+        right = ttk.Frame(main)
         right.pack(side="left", fill="both", expand=True, padx=(14, 0))
 
         self._build_left(left)
@@ -791,152 +779,172 @@ class SerialDeckGui:
 
     def _build_left(self, parent) -> None:
         # -- 连接 --
-        card, _head, body = make_card(parent, "连接", CYAN)
-        card.pack(fill="x")
-        tk.Label(body, text="串口", bg=CARD, fg=DIM,
-                 font=(UI_FONT, 9)).pack(anchor="w")
-        row = tk.Frame(body, bg=CARD)
-        row.pack(fill="x", pady=(5, 0))
-        self.port_var = tk.StringVar()
+        conn = ttk.LabelFrame(parent, text=" 连接 ", padding=(10, 6, 10, 8))
+        conn.pack(fill="x")
+        ttk.Label(conn, text="串口").pack(anchor="w")
+        row = ttk.Frame(conn)
+        row.pack(fill="x", pady=(3, 0))
+        self.port_var = tk.StringVar(value=self._saved_port)
         self.port_combo = ttk.Combobox(
             row, textvariable=self.port_var, values=[], state="normal",
-            style="SerialDeck.TCombobox", font=(UI_FONT, 9), height=8)
+            height=8)
         self.port_combo.pack(side="left", fill="x", expand=True)
-        self.refresh_btn = make_button(row, "刷新", self._refresh_ports,
-                                       font_size=9, pady=5)
+        self.port_combo.bind("<<ComboboxSelected>>",
+                             lambda _e: self._save_config())
+        self.port_combo.bind("<FocusOut>",
+                             lambda _e: self._save_config())
+        self.refresh_btn = ttk.Button(row, text="刷新", width=6,
+                                      command=self._refresh_ports)
         self.refresh_btn.pack(side="left", padx=(6, 0))
-        self.port_hint = tk.Label(body, text="未检测到设备", bg=CARD, fg=FAINT,
-                                  font=(UI_FONT, 8), anchor="w")
-        self.port_hint.pack(fill="x", pady=(7, 0))
+        self.port_hint = ttk.Label(conn, text="未检测到设备", foreground=MUTED)
+        self.port_hint.pack(anchor="w", pady=(5, 0))
 
         # -- 参数 --
-        card, _head, body = make_card(parent, "参数", VIOLET)
-        card.pack(fill="x", pady=(12, 0))
-        grid = tk.Frame(body, bg=CARD)
+        params = ttk.LabelFrame(parent, text=" 参数 ", padding=(10, 6, 10, 8))
+        params.pack(fill="x", pady=(8, 0))
+        grid = ttk.Frame(params)
         grid.pack(fill="x")
         grid.columnconfigure(1, weight=1)
 
-        tk.Label(grid, text="旋转", bg=CARD, fg=DIM, font=(UI_FONT, 9),
-                 anchor="w").grid(row=0, column=0, sticky="w", pady=3)
-        self.rotate_var = tk.StringVar(value="270")
+        cfg = self.config
+        rot = str(cfg.get("rotate") or "270")
+        if rot not in ("270", "90", "180", "0"):
+            rot = "270"
+        ttk.Label(grid, text="旋转").grid(row=0, column=0, sticky="w", pady=2)
+        self.rotate_var = tk.StringVar(value=rot)
         self.rotate_combo = ttk.Combobox(
-            grid, textvariable=self.rotate_var, values=["270", "90", "180", "0"],
-            state="readonly", style="SerialDeck.TCombobox", font=(UI_FONT, 9), width=8)
-        self.rotate_combo.grid(row=0, column=1, sticky="w", padx=(8, 0), pady=3)
-        tk.Label(grid, text="横装 270 · 竖装 90", bg=CARD, fg=FAINT,
-                 font=(UI_FONT, 8)).grid(row=0, column=2, sticky="e", pady=3)
+            grid, textvariable=self.rotate_var,
+            values=["270", "90", "180", "0"], state="readonly", width=6)
+        self.rotate_combo.grid(row=0, column=1, sticky="w", padx=(8, 0), pady=2)
+        self.rotate_combo.bind("<<ComboboxSelected>>",
+                               lambda _e: self._save_config())
+        ttk.Label(grid, text="横装 270 · 竖装 90",
+                  foreground=MUTED).grid(row=0, column=2, sticky="e", pady=2)
 
-        tk.Label(grid, text="帧率", bg=CARD, fg=DIM, font=(UI_FONT, 9),
-                 anchor="w").grid(row=1, column=0, sticky="w", pady=3)
-        self.fps_var = tk.StringVar(value="2.0")
+        fps = str(cfg.get("fps") or "2.0")
+        try:
+            if not 0.5 <= float(fps) <= 10.0:
+                raise ValueError
+        except ValueError:
+            fps = "2.0"
+        ttk.Label(grid, text="帧率").grid(row=1, column=0, sticky="w", pady=2)
+        self.fps_var = tk.StringVar(value=fps)
         self.fps_spin = self._spinbox(grid, self.fps_var, 0.5, 10.0, 0.5)
-        self.fps_spin.grid(row=1, column=1, sticky="w", padx=(8, 0), pady=3)
-        tk.Label(grid, text="fps", bg=CARD, fg=FAINT,
-                 font=(UI_FONT, 8)).grid(row=1, column=2, sticky="e", pady=3)
+        self.fps_spin.grid(row=1, column=1, sticky="w", padx=(8, 0), pady=2)
+        self.fps_spin.bind("<FocusOut>", lambda _e: self._save_config())
+        self.fps_spin.bind("<Return>", lambda _e: self._save_config())
+        ttk.Label(grid, text="fps", foreground=MUTED).grid(
+            row=1, column=2, sticky="e", pady=2)
 
-        tk.Label(grid, text="画质", bg=CARD, fg=DIM, font=(UI_FONT, 9),
-                 anchor="w").grid(row=2, column=0, sticky="w", pady=3)
-        self.quality_var = tk.StringVar(value="82")
+        quality = str(cfg.get("quality") or "82")
+        try:
+            if not 20 <= int(quality) <= 95:
+                raise ValueError
+        except ValueError:
+            quality = "82"
+        ttk.Label(grid, text="画质").grid(row=2, column=0, sticky="w", pady=2)
+        self.quality_var = tk.StringVar(value=quality)
         self.quality_spin = self._spinbox(grid, self.quality_var, 20, 95, 1)
-        self.quality_spin.grid(row=2, column=1, sticky="w", padx=(8, 0), pady=3)
-        tk.Label(grid, text="JPEG", bg=CARD, fg=FAINT,
-                 font=(UI_FONT, 8)).grid(row=2, column=2, sticky="e", pady=3)
+        self.quality_spin.grid(row=2, column=1, sticky="w", padx=(8, 0), pady=2)
+        self.quality_spin.bind("<FocusOut>", lambda _e: self._save_config())
+        self.quality_spin.bind("<Return>", lambda _e: self._save_config())
+        ttk.Label(grid, text="JPEG", foreground=MUTED).grid(
+            row=2, column=2, sticky="e", pady=2)
 
         # -- 操作 --
-        card, _head, body = make_card(parent, "操作", GREEN)
-        card.pack(fill="x", pady=(12, 0))
-        self.start_btn = make_button(
-            body, "▶  开始推屏", self._start_stream,
-            bg=CYAN, fg="#04121A", hover="#67E8F9",
-            font_size=11, bold=True, pady=10)
+        ops = ttk.LabelFrame(parent, text=" 操作 ", padding=(10, 6, 10, 8))
+        ops.pack(fill="x", pady=(8, 0))
+        self.start_btn = ttk.Button(ops, text="开始推屏",
+                                    command=self._start_stream,
+                                    style="Accent.TButton")
         self.start_btn.pack(fill="x")
-        self.stop_btn = make_button(
-            body, "■  停止推屏", self._stop_stream, pady=8)
-        self.stop_btn.pack(fill="x", pady=(8, 0))
-        tk.Frame(body, bg=EDGE, height=1).pack(fill="x", pady=10)
-        self.calibrate_btn = make_button(body, "校准屏幕（发 4 张测试卡）",
-                                         self._calibrate, font_size=9, pady=7)
+        self.stop_btn = ttk.Button(ops, text="停止推屏",
+                                   command=self._stop_stream)
+        self.stop_btn.pack(fill="x", pady=(4, 0))
+        ttk.Separator(ops, orient="horizontal").pack(fill="x", pady=6)
+        self.calibrate_btn = ttk.Button(
+            ops, text="校准屏幕（发送 4 张测试卡）", command=self._calibrate)
         self.calibrate_btn.pack(fill="x")
-        self.save_btn = make_button(body, "保存当前帧 PNG",
-                                    self._save_frame, font_size=9, pady=7)
-        self.save_btn.pack(fill="x", pady=(8, 0))
-        self.preview_var = tk.BooleanVar(value=True)
-        self.preview_chk = tk.Checkbutton(
-            body, text="实时预览（1 fps）", variable=self.preview_var,
-            command=self._toggle_preview, bg=CARD, fg=DIM,
-            activebackground=CARD, activeforeground=TEXT, selectcolor=FIELD,
-            disabledforeground=FAINT, highlightthickness=0, bd=0,
-            font=(UI_FONT, 9))
-        self.preview_chk.pack(anchor="w", pady=(10, 0))
-        self.notify_var = tk.BooleanVar(value=True)
-        self.notify_chk = tk.Checkbutton(
-            body, text="系统通知时整屏显示 4 秒", variable=self.notify_var,
-            command=self._toggle_notify, bg=CARD, fg=DIM,
-            activebackground=CARD, activeforeground=TEXT, selectcolor=FIELD,
-            disabledforeground=FAINT, highlightthickness=0, bd=0,
-            font=(UI_FONT, 9))
-        self.notify_chk.pack(anchor="w", pady=(6, 0))
+        self.save_btn = ttk.Button(ops, text="保存当前帧 PNG",
+                                   command=self._save_frame)
+        self.save_btn.pack(fill="x", pady=(4, 0))
+        self.preview_var = tk.BooleanVar(
+            value=cfg.get("preview", True) is not False)
+        self.preview_chk = ttk.Checkbutton(
+            ops, text="实时预览（1 fps）", variable=self.preview_var,
+            command=self._toggle_preview)
+        self.preview_chk.pack(anchor="w", pady=(6, 0))
+        self.notify_var = tk.BooleanVar(
+            value=cfg.get("notify", True) is not False)
+        self.notify_chk = ttk.Checkbutton(
+            ops, text="系统通知时整屏显示 4 秒", variable=self.notify_var,
+            command=self._toggle_notify)
+        self.notify_chk.pack(anchor="w", pady=(4, 0))
+        self.notify_enabled = bool(self.notify_var.get())
 
-    def _build_right(self, parent) -> None:
-        # -- 预览 --
-        card, head, body = make_card(parent, "实时预览", CYAN)
-        self.preview_card = card
-        card.pack(fill="both", expand=True)
-        tk.Label(head, text="1920 × 440", bg=CARD, fg=FAINT,
-                 font=(UI_FONT, 8)).pack(side="right")
-        self.preview_canvas = tk.Canvas(body, bg="#05070C", highlightthickness=1,
-                                        highlightbackground=EDGE, bd=0)
-        self.preview_canvas.pack(fill="both", expand=True)
-        self.preview_canvas.bind("<Configure>", self._schedule_redraw)
-
-        # -- 统计 --
-        stats = tk.Frame(parent, bg=BG, height=64)
-        stats.pack(fill="x", pady=(12, 0))
+        # -- 统计（填满左栏剩余空间）--
+        stats = ttk.LabelFrame(parent, text=" 运行统计 ",
+                               padding=(10, 4, 10, 6))
+        stats.pack(fill="both", expand=True, pady=(8, 0))
         self.frames_var = tk.StringVar(value="0")
         self.fps_stat_var = tk.StringVar(value="0.0")
         self.bytes_var = tk.StringVar(value="0 B")
         self.ms_var = tk.StringVar(value="—")
+        grid2 = ttk.Frame(stats)
+        grid2.pack(fill="x", expand=True)
         for i, (key, var) in enumerate((
                 ("帧数", self.frames_var),
                 ("平均帧率", self.fps_stat_var),
                 ("已发送", self.bytes_var),
                 ("单帧耗时", self.ms_var))):
-            block = tk.Frame(stats, bg=CARD, highlightbackground=EDGE,
-                             highlightthickness=1)
-            block.pack(side="left", fill="both", expand=True,
-                       padx=(0, 10 if i < 3 else 0))
-            tk.Label(block, text=key, bg=CARD, fg=FAINT,
-                     font=(UI_FONT, 8)).pack(anchor="w", padx=12, pady=(7, 0))
-            tk.Label(block, textvariable=var, bg=CARD, fg=TEXT,
-                     font=(MONO_FONT, 15, "bold")).pack(anchor="w", padx=11,
-                                                       pady=(0, 6))
+            grid2.columnconfigure(i, weight=1)
+            cell = ttk.Frame(grid2)
+            cell.grid(row=0, column=i, sticky="w", padx=(0, 6))
+            ttk.Label(cell, text=key, style="StatCaption.TLabel").pack(
+                anchor="w")
+            ttk.Label(cell, textvariable=var,
+                      style="StatValue.TLabel").pack(anchor="w")
+
+    def _build_right(self, parent) -> None:
+        # -- 预览 --
+        pv = ttk.LabelFrame(parent, text=" 实时预览 ", padding=(8, 6, 8, 8))
+        pv.pack(fill="x")
+        self.preview_canvas = tk.Canvas(
+            pv, bg="#FFFFFF", height=200, highlightthickness=1,
+            highlightbackground="#C8C8C8", bd=0)
+        self.preview_canvas.pack(fill="x")
+        self.preview_canvas.bind("<Configure>", self._schedule_redraw)
 
         # -- 日志 --
-        card, _head, body = make_card(parent, "日志", AMBER)
-        card.pack(fill="x", pady=(12, 0))
+        logf = ttk.LabelFrame(parent, text=" 日志 ", padding=(8, 6, 8, 8))
+        logf.pack(fill="both", expand=True, pady=(10, 0))
+        wrap = ttk.Frame(logf)
+        wrap.pack(fill="both", expand=True)
         self.log_text = tk.Text(
-            body, height=7, bg=FIELD, fg=DIM, insertbackground=TEXT,
-            relief="flat", bd=0, wrap="word", state="disabled",
-            font=(UI_FONT, 9), padx=8, pady=6)
-        self.log_text.pack(fill="both", expand=True)
-        for tag, color in (("stamp", FAINT), ("dim", DIM), ("ok", GREEN),
-                           ("warn", AMBER), ("err", RED), ("info", CYAN)):
+            wrap, height=6, wrap="word", state="disabled", relief="sunken",
+            bd=1, bg="#FFFFFF", fg="#202020", insertbackground="#202020",
+            font=(UI_FONT, 9), padx=6, pady=4)
+        scroll = ttk.Scrollbar(wrap, orient="vertical",
+                               command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.log_text.pack(side="left", fill="both", expand=True)
+        for tag, color in LOG_COLORS.items():
             self.log_text.tag_configure(tag, foreground=color)
 
     def _spinbox(self, parent, var, lo, hi, step):
-        return tk.Spinbox(
+        return ttk.Spinbox(
             parent, textvariable=var, from_=lo, to=hi, increment=step,
-            width=8, bg=FIELD, fg=TEXT, insertbackground=TEXT, relief="flat",
-            buttonbackground="#141C27", highlightthickness=1,
-            highlightbackground=EDGE, highlightcolor=CYAN,
-            disabledbackground=CARD, disabledforeground=FAINT,
-            font=(MONO_FONT, 10), justify="left")
+            width=6)
 
     # ------------------------------------------------------------ 启动
     def _center(self, w: int, h: int) -> None:
         self.root.update_idletasks()
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
+        # 小屏幕上收窄窗口，避免超出屏幕可用区域
+        w = min(w, max(900, sw - 80))
+        h = min(h, max(660, sh - 100))
         x = max(0, (sw - w) // 2)
         y = max(0, (sh - h) // 3)
         self.root.geometry(f"{w}x{h}+{x}+{y}")
@@ -962,7 +970,8 @@ class SerialDeckGui:
             self._refresh_status()
             return
 
-        self.preview_wanted.set()
+        if self.preview_var.get():
+            self.preview_wanted.set()
         self.preview_thread = threading.Thread(target=self._preview_loop,
                                                daemon=True)
         self.preview_thread.start()
@@ -978,7 +987,8 @@ class SerialDeckGui:
         if (_IMPORT_ERROR or self.sampler is None or self.streaming
                 or self.calibrating):
             return
-        if not self._selected_port():
+        if (not self._selected_port()
+                or self._selected_port() not in self._detected_devices):
             self._append_log("未检测到屏幕串口，暂不自动推屏。", "warn")
             return
         self._append_log("自动开始推屏。", "info")
@@ -1029,40 +1039,75 @@ class SerialDeckGui:
                 self._append_log("系统通知联动已开启。", "info")
         else:
             self._append_log("系统通知联动已关闭。", "dim")
+        self._save_config()
 
-    def _notification_frame(self, info: dict) -> Image.Image:
-        """把通知内容渲染成整屏 1920x440 画面。"""
+    def _save_config(self) -> None:
+        data = {
+            "version": 1,
+            "rotate": self.rotate_var.get(),
+            "fps": self.fps_var.get(),
+            "quality": self.quality_var.get(),
+            "port": self._selected_port() or self._saved_port,
+            "preview": bool(self.preview_var.get()),
+            "notify": bool(self.notify_var.get()),
+        }
+        try:
+            write_config(data)
+            self._saved_port = data["port"]
+        except OSError as exc:
+            self._append_log(f"保存配置失败：{exc}", "warn")
+
+    def _notification_frame(self, info: dict,
+                            remaining: float = 4.0) -> Image.Image:
+        """把通知内容渲染成整屏 1920x440 画面（线框强调，不做底色填充）。"""
         w, h = vd.BASE_W, vd.BASE_H
         img = Image.new("RGB", (w, h), vd.BG)
         d = ImageDraw.Draw(img)
-        d.rectangle((0, 0, 14, h - 1), fill=vd.CYAN)
-        self._draw_bell(d, w - 260, h // 2, 360,
-                        vd.blend(vd.CYAN, vd.BG, 0.10), 10)
-        self._draw_bell(d, 112, h // 2, 104, vd.CYAN, 5)
+
+        # 双线框：与仪表盘明显区分，又不用整屏铺色
+        d.rounded_rectangle((10, 10, w - 11, h - 11), radius=32,
+                            outline=vd.CYAN, width=6)
+        d.rounded_rectangle((26, 26, w - 27, h - 27), radius=20,
+                            outline=vd.blend(vd.CYAN, vd.BG, 0.30), width=1)
 
         app = (info.get("app") or "").strip() or "Windows"
         title = (info.get("title") or "").strip() or "系统通知"
         body = (info.get("body") or "").strip() or "收到一条新的 Windows 通知"
 
-        tx = 222
-        max_w = w - tx - 96
-        title_f = vd.F(54, bold=True)
-        body_f = vd.F(29)
+        # 左侧大号铃铛与响铃波纹
+        br = 100
+        bcx, bcy = 224, h // 2 + 6
+        self._draw_bell(d, bcx, bcy, br * 2, vd.CYAN, 9)
+        self._draw_ring_waves(d, bcx, bcy, br)
+
+        tx = 466
+        max_w = w - tx - 370
+        chip_f = vd.F(24, bold=True)
+        title_f = vd.F(64, bold=True)
+        body_f = vd.F(28)
+        chip_h = 44
+        chip_w = int(d.textlength("系统通知", font=chip_f)) + 44
         title_lines = self._wrap_text(d, title, title_f, max_w, 2)
         body_lines = self._wrap_text(d, body, body_f, max_w, 3)
 
-        meta_h, title_lh, body_lh = 30, 64, 40
-        total = meta_h + 10 + len(title_lines) * title_lh
+        title_lh, body_lh = 78, 38
+        total = chip_h + 16 + len(title_lines) * title_lh
         if body_lines:
             total += 12 + len(body_lines) * body_lh
-        y = max(48.0, (h - total) / 2)
-        meta_y = y + meta_h / 2
-        d.text((tx, meta_y), f"{app}   ·   系统通知",
-               font=vd.F(24, bold=True), fill=vd.DIM, anchor="lm")
-        d.text((w - 72, meta_y), datetime.now().strftime("%H:%M"),
-               font=vd.NUM(38), fill=vd.FAINT, anchor="rm")
+        y = max(46.0, (h - total) / 2 - 4)
 
-        y += meta_h + 10
+        # 顶部：线框徽章 + 应用名
+        d.rounded_rectangle((tx, y, tx + chip_w, y + chip_h),
+                            radius=chip_h // 2, outline=vd.CYAN, width=2)
+        d.text((tx + chip_w / 2, y + chip_h / 2), "系统通知",
+               font=chip_f, fill=vd.CYAN, anchor="mm")
+        app_f = vd.F(26, bold=True)
+        d.text((tx + chip_w + 18, y + chip_h / 2),
+               vd.fit_text(d, app, app_f,
+                           w - (tx + chip_w + 18) - 400),
+               font=app_f, fill=vd.DIM, anchor="lm")
+
+        y += chip_h + 16
         for line in title_lines:
             d.text((tx, y), line, font=title_f, fill=vd.TEXT, anchor="lt")
             y += title_lh
@@ -1071,7 +1116,36 @@ class SerialDeckGui:
             for line in body_lines:
                 d.text((tx, y), line, font=body_f, fill=vd.DIM, anchor="lt")
                 y += body_lh
+
+        # 右侧大号时间与日期
+        now = datetime.now()
+        d.text((w - 84, h // 2 - 20), now.strftime("%H:%M"),
+               font=vd.NUM(76), fill=vd.TEXT, anchor="rm")
+        weekday = f"{now.month}月{now.day}日 周{'一二三四五六日'[now.weekday()]}"
+        d.text((w - 84, h // 2 + 34), weekday, font=vd.F(24), fill=vd.DIM,
+               anchor="rm")
+        d.text((w - 84, h // 2 + 70), "将自动返回仪表盘", font=vd.F(20),
+               fill=vd.FAINT, anchor="rm")
+
+        # 底部剩余时间细线
+        bx0, bx1, by = 84, w - 84, h - 34
+        d.rounded_rectangle((bx0, by, bx1, by + 6), radius=3,
+                            fill=vd.blend(vd.CYAN, vd.BG, 0.20))
+        frac = max(0.0, min(1.0, remaining / 4.0))
+        if frac > 0.01:
+            d.rounded_rectangle((bx0, by, bx0 + (bx1 - bx0) * frac, by + 6),
+                                radius=3, fill=vd.CYAN)
         return img
+
+    @staticmethod
+    def _draw_ring_waves(d, cx: float, cy: float, r: float) -> None:
+        """铃铛两侧的响铃弧线。"""
+        for rad, width, alpha in ((r * 1.62, 7, 0.55),
+                                  (r * 1.92, 5, 0.30)):
+            color = vd.blend(vd.CYAN, vd.BG, alpha)
+            for a0, a1 in ((-34, 34), (146, 214)):
+                d.arc((cx - rad, cy - rad, cx + rad, cy + rad), a0, a1,
+                      fill=color, width=width)
 
     @staticmethod
     def _wrap_text(d, text: str, font, max_w: int, max_lines: int) -> list[str]:
@@ -1117,16 +1191,16 @@ class SerialDeckGui:
     # ------------------------------------------------------------ 状态
     def _refresh_status(self) -> None:
         if _IMPORT_ERROR or self.sampler is None:
-            text, color = "● 依赖缺失", RED
+            text, color = "依赖缺失", STATUS_ERROR
         elif self.streaming:
-            text, color = f"● 推屏中  {self._stream_port}", GREEN
+            text, color = f"推屏中  {self._stream_port}", STATUS_OK
         elif self.calibrating:
-            text, color = "● 校准中", AMBER
+            text, color = "校准中", STATUS_BUSY
         elif self.preview_var.get():
-            text, color = "● 实时预览", CYAN
+            text, color = "实时预览", STATUS_PREVIEW
         else:
-            text, color = "○ 空闲", FAINT
-        self.status_label.configure(text=text, fg=color)
+            text, color = "空闲", STATUS_IDLE
+        self.status_label.configure(text=text, foreground=color)
 
     def _sync_controls(self) -> None:
         ok = _IMPORT_ERROR is None and self.sampler is not None
@@ -1162,15 +1236,28 @@ class SerialDeckGui:
         self.port_combo.configure(values=values)
         current = self._selected_port()
         devices = [p.device for p in ports]
-        if values and current not in devices:
-            self.port_var.set(values[0])
+        self._detected_devices = devices
+        if current in devices:
+            wanted = current
+        elif self._saved_port in devices:
+            wanted = self._saved_port
+        elif not self._saved_port:
+            wanted = devices[0] if devices else ""
+        else:
+            wanted = ""          # 上次的串口不在线：不自动改选别的设备
+        if wanted:
+            pick = next((v for v in values
+                         if v.split("·")[0].strip() == wanted), "")
+            if pick:
+                self.port_var.set(pick)
         if values:
-            self.port_hint.configure(text=f"已发现 {len(values)} 个候选串口", fg=DIM)
+            self.port_hint.configure(text=f"已发现 {len(values)} 个候选串口",
+                                     foreground=MUTED)
             if announce:
                 self._append_log(
                     f"发现 {len(values)} 个候选串口：" + "，".join(devices), "ok")
         else:
-            self.port_hint.configure(text="未检测到设备", fg=FAINT)
+            self.port_hint.configure(text="未检测到设备", foreground="#8A8A8A")
             if announce:
                 self._append_log(
                     "未检测到串口屏设备，检查 USB 连接（使用前请退出官方上位机软件）。",
@@ -1203,6 +1290,7 @@ class SerialDeckGui:
             messagebox.showwarning("参数错误", "画质需要是 20–95 之间的整数。")
             return
         rotate = int(self.rotate_var.get())
+        self._save_config()
 
         self._stream_port = port
         self.streaming = True
@@ -1239,7 +1327,9 @@ class SerialDeckGui:
             while not self.send_stop.is_set():
                 t = time.perf_counter()
                 if time.time() < self._notice_until:
-                    img = self._notification_frame(self._notification or {})
+                    img = self._notification_frame(
+                        self._notification or {},
+                        self._notice_until - time.time())
                 else:
                     img = self.dash.render(self.sampler.get())
                 ms = vd.send_frame(disp, img, rotate, quality)
@@ -1297,6 +1387,7 @@ class SerialDeckGui:
         else:
             self.preview_wanted.clear()
         self._refresh_status()
+        self._save_config()
 
     def _schedule_redraw(self, _evt=None) -> None:
         if self._redraw_pending:
@@ -1315,18 +1406,21 @@ class SerialDeckGui:
         if w < 30 or h < 30:
             return
         if self.last_img is None:
-            cv.create_text(w // 2, h // 2, text="等待第一帧数据…",
-                           fill=FAINT, font=(UI_FONT, 10))
+            cv.create_text(w // 2, h // 2, text="等待第一帧数据",
+                           fill=MUTED, font=(UI_FONT, 10))
             return
         img = self.last_img
-        scale = min((w - 20) / img.width, (h - 20) / img.height)
+        scale = min((w - 16) / img.width, (h - 16) / img.height)
         nw = max(1, int(img.width * scale))
         nh = max(1, int(img.height * scale))
+        want = max(120, nh + 18)
+        if abs(h - want) > 2:      # 让预览高度贴合画面比例，减少空白
+            cv.configure(height=want)
         self.photo = ImageTk.PhotoImage(img.resize((nw, nh), Image.LANCZOS))
         cv.create_image(w // 2, h // 2, image=self.photo)
         cv.create_rectangle(w // 2 - nw // 2 - 1, h // 2 - nh // 2 - 1,
                             w // 2 + nw // 2 + 1, h // 2 + nh // 2 + 1,
-                            outline=EDGE)
+                            outline="#C8C8C8")
 
     # ------------------------------------------------------------ 工具
     def _calibrate(self) -> None:
@@ -1507,6 +1601,7 @@ class SerialDeckGui:
         if self._quitting:
             return
         self._quitting = True
+        self._save_config()
         self.alive.set()
         self.preview_wanted.clear()
         self.send_stop.set()

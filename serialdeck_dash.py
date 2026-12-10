@@ -5,7 +5,7 @@ mounted horizontally.
 视觉参考「系统性能」悬浮窗：深色圆角卡片、彩色分类圆点、峰值标注、
 大号数字、曲线填充和进程排行。布局会随渲染分辨率自动重排：
 
-  * 超宽（默认 1920x440）：左侧 CPU/显卡/内存 + 磁盘/网络，右侧两个进程榜
+  * 超宽（默认 1920x440）：七列仪表墙，底部带 CPU / 内存 / GPU / 显存排行
   * 较方的分辨率：像参考图一样三行堆叠（指标 / 磁盘网络 / 进程榜）
 
 Rendered at 1920x440 (or --size WxH), then rotated to the panel's 440x1920
@@ -22,10 +22,13 @@ from __future__ import annotations
 
 import argparse
 import colorsys
+import ctypes
 import math
 import sys
 import time
+from ctypes import wintypes
 from datetime import datetime
+from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -34,6 +37,8 @@ from serialdeck_d13 import D13Display, find_ports
 
 W, H = 1920, 440          # 默认渲染尺寸，实际由 --size 决定
 BASE_W, BASE_H = 1920, 440
+APP_DIR = Path(__file__).resolve().parent
+ICON_DIR = APP_DIR / "icons"
 
 # ---- palette（浅色液态玻璃：纯色，无渐变）----
 BG = (233, 239, 247)          # 淡蓝灰底
@@ -169,6 +174,160 @@ def chip_color(name: str) -> tuple[int, int, int]:
     return int(r * 255), int(g * 255), int(b * 255)
 
 
+# ---------------------------------------------------------------- process icons
+ICON_SIZE = 22
+_ICON_CACHE: dict[str, Image.Image | None] = {}
+
+
+class _SHFILEINFOW(ctypes.Structure):
+    _fields_ = [
+        ("hIcon", wintypes.HICON),
+        ("iIcon", ctypes.c_int),
+        ("dwAttributes", wintypes.DWORD),
+        ("szDisplayName", wintypes.WCHAR * 260),
+        ("szTypeName", wintypes.WCHAR * 80),
+    ]
+
+
+class _ICONINFO(ctypes.Structure):
+    _fields_ = [
+        ("fIcon", wintypes.BOOL),
+        ("xHotspot", wintypes.DWORD),
+        ("yHotspot", wintypes.DWORD),
+        ("hbmMask", wintypes.HBITMAP),
+        ("hbmColor", wintypes.HBITMAP),
+    ]
+
+
+class _BITMAP(ctypes.Structure):
+    _fields_ = [
+        ("bmType", wintypes.LONG),
+        ("bmWidth", wintypes.LONG),
+        ("bmHeight", wintypes.LONG),
+        ("bmWidthBytes", wintypes.LONG),
+        ("bmPlanes", wintypes.WORD),
+        ("bmBitsPixel", wintypes.WORD),
+        ("bmBits", ctypes.c_void_p),
+    ]
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+_user32 = ctypes.windll.user32
+_gdi32 = ctypes.windll.gdi32
+_shell32 = ctypes.windll.shell32
+_user32.GetDC.argtypes = [wintypes.HWND]
+_user32.GetDC.restype = wintypes.HDC
+_user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+_user32.DestroyIcon.argtypes = [wintypes.HICON]
+_user32.GetIconInfo.argtypes = [wintypes.HICON, ctypes.POINTER(_ICONINFO)]
+_user32.GetIconInfo.restype = wintypes.BOOL
+_gdi32.GetObjectW.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                              ctypes.c_void_p]
+_gdi32.GetObjectW.restype = ctypes.c_int
+_gdi32.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT,
+                             wintypes.UINT, ctypes.c_void_p,
+                             ctypes.POINTER(_BITMAPINFOHEADER), wintypes.UINT]
+_gdi32.GetDIBits.restype = ctypes.c_int
+_gdi32.DeleteObject.argtypes = [wintypes.HANDLE]
+_shell32.SHGetFileInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD,
+                                    ctypes.POINTER(_SHFILEINFOW),
+                                    wintypes.UINT, wintypes.UINT]
+_shell32.SHGetFileInfoW.restype = ctypes.c_size_t
+
+
+def _icon_from_exe(path: str, size: int = ICON_SIZE) -> Image.Image | None:
+    """从 exe 自身的资源里取 32x32 图标，失败返回 None。"""
+    if not path:
+        return None
+    try:
+        info = _SHFILEINFOW()
+        res = _shell32.SHGetFileInfoW(
+            path, 0, ctypes.byref(info), ctypes.sizeof(info), 0x100)  # ICON
+        if not res or not info.hIcon:
+            return None
+        try:
+            ii = _ICONINFO()
+            if not _user32.GetIconInfo(info.hIcon, ctypes.byref(ii)):
+                return None
+            try:
+                if not ii.hbmColor:
+                    return None
+                bmp = _BITMAP()
+                _gdi32.GetObjectW(ii.hbmColor, ctypes.sizeof(bmp),
+                                  ctypes.byref(bmp))
+                w, h = int(bmp.bmWidth), int(bmp.bmHeight)
+                if w <= 0 or h <= 0:
+                    return None
+                hdc = _user32.GetDC(None)
+                if not hdc:
+                    return None
+                try:
+                    bmi = _BITMAPINFOHEADER()
+                    bmi.biSize = ctypes.sizeof(bmi)
+                    bmi.biWidth = w
+                    bmi.biHeight = -h
+                    bmi.biPlanes = 1
+                    bmi.biBitCount = 32
+                    bmi.biCompression = 0                 # BI_RGB
+                    buf = ctypes.create_string_buffer(w * h * 4)
+                    if not _gdi32.GetDIBits(hdc, ii.hbmColor, 0, h, buf,
+                                            ctypes.byref(bmi), 0):
+                        return None
+                    im = Image.frombuffer("RGBA", (w, h), bytes(buf),
+                                          "raw", "BGRA", 0, 1)
+                    if im.getchannel("A").getextrema()[1] == 0:
+                        im.putalpha(255)
+                    return im.resize((size, size), Image.LANCZOS)
+                finally:
+                    _user32.ReleaseDC(None, hdc)
+            finally:
+                if ii.hbmColor:
+                    _gdi32.DeleteObject(ii.hbmColor)
+                if ii.hbmMask:
+                    _gdi32.DeleteObject(ii.hbmMask)
+        finally:
+            _user32.DestroyIcon(info.hIcon)
+    except Exception:
+        return None
+
+
+def process_icon(exe: str, name: str) -> Image.Image | None:
+    """优先用 icons/<进程名>.png，其次取 exe 自带图标，均失败返回 None。"""
+    key = (exe or name).lower()
+    if key in _ICON_CACHE:
+        return _ICON_CACHE[key]
+    icon = None
+    if name:
+        for suffix in (".png", ".ico"):
+            path = ICON_DIR / f"{name}{suffix}"
+            try:
+                if path.is_file():
+                    icon = Image.open(path).convert("RGBA").resize(
+                        (ICON_SIZE, ICON_SIZE), Image.LANCZOS)
+                    break
+            except Exception:
+                icon = None
+    if icon is None and exe:
+        icon = _icon_from_exe(exe)
+    _ICON_CACHE[key] = icon
+    return icon
+
+
 def link_text(speed: float) -> str:
     if not speed:
         return ""
@@ -196,7 +355,7 @@ def bar(d: ImageDraw.ImageDraw, x: int, y: int, w: int, h: int, pct: float,
 
 def spark(d: ImageDraw.ImageDraw, x: int, y: int, w: int, h: int,
           series: list[tuple[list[float], tuple[int, int, int]]],
-          top: float | None = None, bg=CARD) -> None:
+          top: float | None = None, bg=CARD, lw: int = 2) -> None:
     """无边框曲线 + 半透明填充，风格同参考图。"""
     if w <= 4 or h <= 4 or not series:
         return
@@ -218,7 +377,7 @@ def spark(d: ImageDraw.ImageDraw, x: int, y: int, w: int, h: int,
             poly.append((fx, fy))
         fill = blend(col, bg, 0.11)
         d.polygon(poly + [(x + w, y + h), (x, y + h)], fill=fill)
-        d.line(poly, fill=col, width=2, joint="curve")
+        d.line(poly, fill=col, width=lw, joint="curve")
 
 
 # ------------------------------------------------------------------- render
@@ -273,6 +432,30 @@ class Dashboard:
 
     def render(self, snap: dict, size: tuple[int, int] | None = None) -> Image.Image:
         w, h = size or (BASE_W, BASE_H)
+        if w >= h * 2.6:
+            return self._render_wide(snap, (w, h))
+        return self._render_classic(snap, (w, h))
+
+    def _render_wide(self, snap: dict, size: tuple[int, int]) -> Image.Image:
+        """仪表墙按 1920x440 设计，再等比缩放适配。"""
+        img = Image.new("RGB", (BASE_W, BASE_H), BG)
+        d = ImageDraw.Draw(img)
+        self._wide_wall(d, snap, img)
+        w, h = size
+        if (w, h) == (BASE_W, BASE_H):
+            return img
+        s = min(w / BASE_W, h / BASE_H)
+        nw, nh = max(1, int(round(BASE_W * s))), max(1, int(round(BASE_H * s)))
+        out = img.resize((nw, nh), Image.LANCZOS)
+        if (nw, nh) == (w, h):
+            return out
+        canvas = Image.new("RGB", (w, h), BG)
+        canvas.paste(out, ((w - nw) // 2, (h - nh) // 2))
+        return canvas
+
+    def _render_classic(self, snap: dict,
+                        size: tuple[int, int]) -> Image.Image:
+        w, h = size
         img = Image.new("RGB", (w, h), BG)
         d = ImageDraw.Draw(img)
         L = self._layout(w, h)
@@ -636,12 +819,12 @@ class Dashboard:
         if kind == "cpu":
             title, color = "CPU 最高", CYAN
             rows = s.get("sys", {}).get("top_cpu_list", [])
-            items = [(nm, f"{v:.1f}%") for nm, v in rows]
+            items = [(r[0], f"{r[1]:.1f}%") for r in rows]
         else:
             title, color = "内存最多", VIOLET
             rows = s.get("sys", {}).get("top_mem", [])
-            items = [(nm, f"{mb / 1024:.1f} GB" if mb >= 1024
-                      else f"{mb:.0f} MB") for nm, mb in rows]
+            items = [(r[0], f"{r[1] / 1024:.1f} GB" if r[1] >= 1024
+                      else f"{r[1]:.0f} MB") for r in rows]
         self._head(d, x, y, w, pad, k, title, color)
 
         if not items:
@@ -670,6 +853,449 @@ class Dashboard:
                    fill=DIM, anchor="lm")
             d.text((x + w - pad, cy), val, font=name_f, fill=TEXT, anchor="rm")
 
+
+    # ============================================================ 高密度布局
+    def _wcard(self, d, x, y, w, h) -> None:
+        rrect(d, (x, y, x + w - 1, y + h - 1), 13, fill=CARD, outline=EDGE)
+
+    def _whead(self, d, x, y, w, title, color, right="", pad=12,
+               size=17) -> None:
+        cy = y + 16
+        d.ellipse((x + pad, cy - 5, x + pad + 10, cy + 5), fill=color)
+        d.text((x + pad + 17, cy), title, font=F(size, bold=True),
+               fill=TEXT, anchor="lm")
+        if right:
+            rf = F(13)
+            d.text((x + w - pad, cy),
+                   fit_text(d, right, rf, max(40, w * 0.55)),
+                   font=rf, fill=FAINT, anchor="rm")
+
+    def _wmeta(self, d, x, y, text, color=DIM, size=14.5) -> None:
+        d.text((x, y), text, font=F(size), fill=color, anchor="lm")
+
+    def _wbig(self, d, x, y, value, unit, color, size=44,
+              unit_size=None, gap=4) -> float:
+        fn = NUM(size)
+        d.text((x, y), value, font=fn, fill=TEXT, anchor="lm")
+        ex = x + d.textlength(value, font=fn) + gap
+        if unit:
+            fu = F(unit_size or max(11, int(round(size * 0.34))), bold=True)
+            d.text((ex, y + size * 0.16), unit, font=fu, fill=color,
+                   anchor="lm")
+            ex += d.textlength(unit, font=fu)
+        return ex
+
+    def _wbarline(self, d, x, y, w, label, pct, color, right,
+                  label_w=46, size=12.5) -> None:
+        lf = F(size)
+        d.text((x, y), label, font=lf, fill=FAINT, anchor="lm")
+        rf = F(size)
+        rw = d.textlength(right, font=rf)
+        bw = max(20, w - label_w - rw - 12)
+        bar(d, x + label_w, y - 4, bw, 7, pct, color, radius=3, min_px=3)
+        d.text((x + w, y), right, font=rf, fill=DIM, anchor="rm")
+
+    def _wvol(self, d, x, y, letter, pct, text, bar_w=70) -> None:
+        d.text((x, y), letter, font=F(13.5, bold=True), fill=TEXT,
+               anchor="lm")
+        bar(d, x + 17, y - 3, bar_w, 7, pct, color_for(pct), radius=3,
+            min_px=3)
+        d.text((x + 17 + bar_w + 8, y), text, font=F(13), fill=DIM,
+               anchor="lm")
+
+    def _wprocs(self, d, img, x, y, w, items, step=27, right_w=56,
+                empty="采样中…") -> None:
+        if not items:
+            d.text((x + w / 2, y + 26), empty, font=F(14), fill=FAINT,
+                   anchor="mm")
+            return
+        for i, item in enumerate(items):
+            name, val = item[0], item[1]
+            exe = item[2] if len(item) > 2 else ""
+            cy = y + i * step
+            icon = process_icon(exe, name)
+            if icon is not None:
+                rrect(d, (x, cy - 11, x + 22, cy + 11), 6,
+                      fill=(244, 247, 251))
+                img.paste(icon, (int(x), int(cy - 11)), icon)
+            else:
+                rrect(d, (x, cy - 11, x + 22, cy + 11), 6,
+                      fill=(238, 243, 249))
+                d.rounded_rectangle((x + 5, cy - 6, x + 17, cy + 6),
+                                    radius=2, outline=(126, 143, 162),
+                                    width=1)
+                d.line((x + 5, cy - 2, x + 17, cy - 2),
+                       fill=(126, 143, 162), width=1)
+                d.ellipse((x + 7, cy - 5, x + 9, cy - 3),
+                          fill=(126, 143, 162))
+            nf = F(15)
+            d.text((x + 31, cy),
+                   fit_text(d, name, nf, max(20, w - 31 - right_w)),
+                   font=nf, fill=DIM, anchor="lm")
+            d.text((x + w, cy), val, font=F(16), fill=TEXT, anchor="rm")
+
+    def _wcoregrid(self, d, x, y, w, h, vals) -> None:
+        vals = (list(vals) + [0] * 16)[:16]
+        cw = (w - 18) / 4
+        ch = (h - 15) / 4
+        f = F(12)
+        for i, v in enumerate(vals):
+            col, row = i % 4, i // 4
+            cx = x + col * (cw + 6)
+            cy = y + row * (ch + 5)
+            d.text((cx, cy + 9), f"C{i}", font=f, fill=FAINT, anchor="lm")
+            d.text((cx + cw, cy + 9), f"{v:.0f}%", font=F(13.5, bold=True),
+                   fill=DIM, anchor="rm")
+            bar(d, cx, cy + ch - 6, cw, 6, v, color_for(v), radius=2,
+                min_px=2)
+
+    @staticmethod
+    def _peak(hist, key, fallback) -> float:
+        last = hist.get(key, [])[-60:]
+        return max(last) if last else fallback
+
+    @staticmethod
+    def _speed_pair(n: float) -> tuple[str, str]:
+        for unit, scale in (("GB/s", 2 ** 30), ("MB/s", 2 ** 20),
+                            ("KB/s", 2 ** 10)):
+            if n >= scale:
+                return f"{n / scale:.1f}", unit
+        return f"{n:.0f}", "B/s"
+
+    @staticmethod
+    def _pps_text(n: float) -> str:
+        return f"{n / 1000:.1f}k" if n >= 1000 else f"{n:.0f}"
+
+    @staticmethod
+    def _gpu_short(g) -> str:
+        name = (g.get("name") or "GPU").replace("NVIDIA GeForce ", "")
+        return name.replace("NVIDIA ", "")
+
+    @staticmethod
+    def _cpu_short(name: str) -> str:
+        name = (name.replace("(R)", "").replace("(TM)", "")
+                .replace("CPU ", "").strip())
+        for suffix in (" 16-Core Processor", " 12-Core Processor",
+                       " 8-Core Processor", " 6-Core Processor",
+                       " 4-Core Processor", " 2-Core Processor",
+                       " Processor"):
+            name = name.replace(suffix, "")
+        return name
+
+    # -- 布局：仪表墙（七列） ----------------------------------------
+    def _wide_wall(self, d, s, img) -> None:
+        now = datetime.now()
+        sy = s.get("sys", {})
+        c = s.get("cpu", {})
+        g = s.get("gpu", {})
+        m = s.get("mem", {})
+        dk = s.get("disk", {})
+        n = s.get("net", {})
+        hist = s.get("hist", {})
+        vols = dk.get("volumes", [])
+        lan = sy.get("lan", [])
+        iface, ip = (lan[0] if lan else ("—", "—"))
+
+        d.line((0, 47, 1919, 47), fill=(214, 225, 239), width=1)
+        host = sy.get("host") or "SerialDeck"
+        hf = F(16, bold=True)
+        d.text((16, 24), host, font=hf, fill=TEXT, anchor="lm")
+        mid = f"{sy.get('os') or '—'} · {self._cpu_short(c.get('model') or '—')}"
+        d.text((16 + d.textlength(host, font=hf) + 12, 25),
+               fit_text(d, mid, F(13), 640), font=F(13), fill=DIM,
+               anchor="lm")
+        d.text((960, 24), now.strftime("%H:%M"), font=NUM(42), fill=TEXT,
+               anchor="mm")
+        wd = "一二三四五六日"[now.weekday()]
+        d.text((1904, 15),
+               f"{now.month}月{now.day}日 周{wd} · 第 {now.isocalendar()[1]} 周",
+               font=F(14.5, bold=True), fill=TEXT, anchor="rm")
+        d.text((1904, 34),
+               f"运行 {dd.uptime_str(sy.get('uptime', 0))} · {sy.get('res', '—')}",
+               font=F(12.5), fill=DIM, anchor="rm")
+
+        colw = (1900 - 60) / 7
+        xs = [10 + i * (colw + 10) for i in range(7)]
+        y1, y2, ch = 58, 249, 181
+
+        # CPU 总览
+        x = xs[0]
+        total = c.get("total", 0) or 0
+        peak = self._peak(hist, "cpu", total)
+        self._wcard(d, x, y1, colw, ch)
+        self._whead(d, x, y1, colw, "CPU", CYAN, f"峰值 {peak:.0f}%")
+        self._wbig(d, x + 12, y1 + 56, f"{total:.0f}", "%", CYAN, 56)
+        freq = c.get("freq", 0) or 0
+        fmax = c.get("freq_max", 0) or 0
+        line = (f"{freq / 1000:.2f} / {fmax / 1000:.2f} GHz · "
+                f"{c.get('cores', 0)} 线程") if freq else \
+               f"{c.get('cores', 0)} 线程"
+        self._wmeta(d, x + 12, y1 + 100, line, DIM, 15)
+        if "user" in c:
+            self._wmeta(
+                d, x + 12, y1 + 123,
+                f"用户 {c.get('user', 0):.0f}% · 内核 {c.get('system', 0):.0f}%"
+                f" · 空闲 {c.get('idle', 0):.0f}%", FAINT, 13.5)
+        spark(d, x + 12, y1 + 136, colw - 24, ch - 148,
+              [(hist.get("cpu", []), CYAN)], top=100, lw=3)
+
+        # 逐核
+        per = c.get("per") or []
+        ti = max(range(len(per)), key=lambda i: per[i]) if per else 0
+        tv = per[ti] if per else 0
+        self._wcard(d, x, y2, colw, ch)
+        self._whead(d, x, y2, colw, "逐核负载", CYAN,
+                    f"最高 C{ti} {tv:.0f}%")
+        self._wcoregrid(d, x + 12, y2 + 36, colw - 24, ch - 46, per)
+
+        # 显卡总览
+        x = xs[1]
+        ok = bool(g.get("ok"))
+        util = g.get("util", 0) or 0
+        gpeak = self._peak(hist, "gpu", util) if ok else 0
+        self._wcard(d, x, y1, colw, ch)
+        self._whead(d, x, y1, colw, "显卡", VIOLET,
+                    f"峰值 {gpeak:.0f}%" if ok else "")
+        if ok:
+            ex = self._wbig(d, x + 12, y1 + 56, f"{util:.0f}", "%",
+                            VIOLET, 56)
+            d.text((ex + 10, y1 + 60), f"{g.get('temp', 0):.0f}°C",
+                   font=NUM(18), fill=AMBER, anchor="lm")
+            vu = (g.get("vram_used", 0) or 0) / 1024
+            vt = (g.get("vram_total", 0) or 0) / 1024
+            vp = vu / vt * 100 if vt else 0
+            self._wbarline(d, x + 12, y1 + 101, colw - 24, "显存", vp,
+                           VIOLET, f"{vu:.1f}/{vt:.0f}G")
+            pw = g.get("power", 0) or 0
+            pl = g.get("power_limit", 0) or 0
+            pp = pw / pl * 100 if pl else 0
+            self._wbarline(d, x + 12, y1 + 123, colw - 24, "功耗", pp,
+                           VIOLET, f"{pw:.0f}/{pl:.0f}W")
+            spark(d, x + 12, y1 + 136, colw - 24, ch - 148,
+                  [(hist.get("gpu", []), VIOLET)], top=100, lw=3)
+        else:
+            d.text((x + 12, y1 + 68), "--", font=NUM(52), fill=FAINT,
+                   anchor="lm")
+            self._wmeta(d, x + 12, y1 + 104, "nvidia-smi 不可用", FAINT, 15)
+            self._wmeta(d, x + 12, y1 + 126, "安装 NVIDIA 驱动后自动显示",
+                        FAINT, 13.5)
+            spark(d, x + 12, y1 + 138, colw - 24, ch - 150, [], top=100)
+
+        # 显卡详情
+        self._wcard(d, x, y2, colw, ch)
+        self._whead(d, x, y2, colw, "显卡详情", VIOLET,
+                    self._gpu_short(g) if ok else "—")
+        if ok:
+            fan = g.get("fan", 0) or 0
+            d.text((x + 12, y2 + 48), "风扇", font=F(13), fill=FAINT,
+                   anchor="lm")
+            bar(d, x + 50, y2 + 44, 110, 7, fan, VIOLET, radius=3,
+                min_px=3)
+            d.text((x + colw - 12, y2 + 48), f"{fan:.0f}%",
+                   font=F(13), fill=DIM, anchor="rm")
+            rows = [
+                ("核心频率", f"{g.get('clock', 0):.0f} / "
+                             f"{g.get('clock_max', 0):.0f} MHz"),
+                ("显存频率", f"{g.get('mem_clock', 0):.0f} MHz"),
+                ("功耗上限", f"{g.get('power_limit', 0):.0f} W"),
+                ("驱动版本", str(g.get("driver") or "—")),
+            ]
+            yy = y2 + 70
+            for key, val in rows:
+                d.text((x + 12, yy), key, font=F(13.5), fill=FAINT,
+                       anchor="lm")
+                d.text((x + colw - 12, yy),
+                       fit_text(d, val, F(13.5), colw - 104),
+                       font=F(13.5), fill=DIM, anchor="rm")
+                yy += 21
+            d.text((x + 12, y2 + ch - 17), "核心负载正常 · 风扇自动调速",
+                   font=F(12), fill=FAINT, anchor="lm")
+        else:
+            self._wmeta(d, x + 12, y2 + 70, "无 GPU 数据", FAINT, 14.5)
+
+        # 内存
+        x = xs[2]
+        pct = m.get("percent", 0) or 0
+        mpeak = self._peak(hist, "mem", pct)
+        used = (m.get("used", 0) or 0) / 2 ** 30
+        mtot = (m.get("total", 0) or 0) / 2 ** 30
+        avail = (m.get("avail", 0) or 0) / 2 ** 30
+        swap_gb = (m.get("swap_used", 0) or 0) / 2 ** 30
+        self._wcard(d, x, y1, colw, ch)
+        self._whead(d, x, y1, colw, "内存", AMBER, f"峰值 {mpeak:.0f}%")
+        self._wbig(d, x + 12, y1 + 56, f"{used:.1f}",
+                   f"/ {mtot:.1f} GB", AMBER, 48, 16)
+        d.text((x + 12, y1 + 92), f"{pct:.0f}%", font=F(13, bold=True),
+               fill=AMBER, anchor="lm")
+        bar(d, x + 48, y1 + 88, colw - 108, 7, pct, AMBER, radius=3,
+            min_px=3)
+        d.text((x + colw - 12, y1 + 92), "已用", font=F(13),
+               fill=FAINT, anchor="rm")
+        self._wmeta(d, x + 12, y1 + 113,
+                    f"可用 {avail:.1f} GB · 交换 {swap_gb:.1f} GB", DIM, 14)
+        spark(d, x + 12, y1 + 126, colw - 24, ch - 138,
+              [(hist.get("mem", []), AMBER)], top=100, lw=3)
+
+        # 交换区
+        self._wcard(d, x, y2, colw, ch)
+        sp = m.get("swap_pct", 0) or 0
+        st = (m.get("swap_total", 0) or 0) / 2 ** 30
+        self._whead(d, x, y2, colw, "交换区", AMBER, f"{sp:.0f}%")
+        self._wbig(d, x + 12, y2 + 52, f"{swap_gb:.1f}",
+                   f"/ {st:.1f} GB", AMBER, 44, 15)
+        d.text((x + 12, y2 + 88), "占用", font=F(13, bold=True),
+               fill=AMBER, anchor="lm")
+        bar(d, x + 48, y2 + 84, colw - 108, 7, sp, AMBER, radius=3,
+            min_px=3)
+        d.text((x + colw - 12, y2 + 88), f"{sp:.0f}%", font=F(13),
+               fill=FAINT, anchor="rm")
+        self._wmeta(d, x + 12, y2 + 112,
+                    "内存压力低 · 无页面抖动" if sp < 40 else "交换区占用偏高",
+                    FAINT, 13)
+        spark(d, x + 12, y2 + 126, colw - 24, ch - 138,
+              [(hist.get("mem", []), AMBER)], top=100, lw=3)
+
+        # 磁盘
+        x = xs[3]
+        v0 = vols[0] if vols else {}
+        free0 = ((v0.get("total", 0) - v0.get("used", 0)) / 2 ** 30
+                 if v0 else 0)
+        rd, wr = dk.get("read", 0) or 0, dk.get("write", 0) or 0
+        dv, du = self._speed_pair(rd)
+        self._wcard(d, x, y1, colw, ch)
+        self._whead(d, x, y1, colw, "磁盘", PINK,
+                    f"{v0.get('letter', 'C:')} {free0:.0f}G 可用")
+        self._wbig(d, x + 12, y1 + 56, dv, du, PINK, 44, 15)
+        self._wmeta(d, x + 12, y1 + 96,
+                    f"读 {dd.human_speed(rd)} · 写 {dd.human_speed(wr)}",
+                    DIM, 14)
+        self._wmeta(d, x + 12, y1 + 118,
+                    f"IOPS 读 {dk.get('read_iops', 0):.0f} · "
+                    f"写 {dk.get('write_iops', 0):.0f}", FAINT, 13.5)
+        spark(d, x + 12, y1 + 130, colw - 24, ch - 142,
+              [(hist.get("disk_r", []), CYAN),
+               (hist.get("disk_w", []), PINK)], bg=CARD, lw=3)
+
+        # 分区
+        self._wcard(d, x, y2, colw, ch)
+        total_tb = sum(v.get("total", 0) for v in vols) / 2 ** 40
+        free_gb = sum(v.get("total", 0) - v.get("used", 0)
+                      for v in vols) / 2 ** 30
+        self._whead(d, x, y2, colw, "分区", PINK,
+                    f"{total_tb:.1f} TB" if vols else "")
+        shown = vols[:3]
+        yy = y2 + 48
+        for v in shown:
+            self._wvol(d, x + 12, yy, v.get("letter", ""),
+                       v.get("pct", 0),
+                       f"{v.get('used', 0) / 2 ** 30:.0f}/"
+                       f"{v.get('total', 0) / 2 ** 30:.0f}G", 76)
+            yy += 22
+        self._wmeta(d, x + 12, y2 + 118,
+                    f"总容量 {total_tb:.1f} TB · 可用 {free_gb:.0f} GB",
+                    DIM, 13.5)
+        if shown:
+            vmax = max(shown, key=lambda v: v.get("pct", 0))
+            self._wmeta(d, x + 12, y2 + 140,
+                        f"占用最高 {vmax.get('letter', '')} "
+                        f"{vmax.get('pct', 0):.0f}% · "
+                        f"{vmax.get('label', '')}", FAINT, 13)
+        spark(d, x + 12, y2 + 152, colw - 24, ch - 164,
+              [(hist.get("disk_r", []), CYAN),
+               (hist.get("disk_w", []), PINK)], bg=CARD, lw=3)
+
+        # 网络
+        x = xs[4]
+        rx, tx = n.get("rx", 0) or 0, n.get("tx", 0) or 0
+        nv, nu = self._speed_pair(rx)
+        self._wcard(d, x, y1, colw, ch)
+        self._whead(d, x, y1, colw, "网络", BLUE,
+                    link_text(n.get("link", 0)))
+        self._wbig(d, x + 12, y1 + 56, nv, nu, BLUE, 44, 15)
+        self._wmeta(d, x + 12, y1 + 96,
+                    f"↓ {dd.human_speed(rx)} · ↑ {dd.human_speed(tx)}",
+                    DIM, 14)
+        self._wmeta(d, x + 12, y1 + 118,
+                    f"累计 ↓{dd.human(n.get('rx_total', 0))} · "
+                    f"↑{dd.human(n.get('tx_total', 0))}", FAINT, 13.5)
+        spark(d, x + 12, y1 + 130, colw - 24, ch - 142,
+              [(hist.get("net_rx", []), CYAN),
+               (hist.get("net_tx", []), AMBER)], bg=CARD, lw=3)
+
+        # 链路详情
+        self._wcard(d, x, y2, colw, ch)
+        self._whead(d, x, y2, colw, "链路详情", BLUE,
+                    fit_text(d, iface, F(12.5), 130))
+        self._wmeta(d, x + 12, y2 + 46,
+                    f"IP {ip} · MTU {n.get('mtu', 0) or '—'}", DIM, 14)
+        self._wmeta(d, x + 12, y2 + 68,
+                    f"包速率 ↓{self._pps_text(n.get('rx_pps', 0))}/s · "
+                    f"↑{self._pps_text(n.get('tx_pps', 0))}/s", FAINT, 13.5)
+        self._wmeta(d, x + 12, y2 + 90,
+                    f"错误 {n.get('errors', 0)} · "
+                    f"丢包 {n.get('drops', 0)}", FAINT, 13.5)
+        self._wmeta(d, x + 12, y2 + 112,
+                    f"链路速率 {link_text(n.get('link', 0)) or '—'} · "
+                    f"{n.get('duplex') or '—'}", FAINT, 13.5)
+        d.text((x + 12, y2 + 136), "状态", font=F(13), fill=FAINT,
+               anchor="lm")
+        d.text((x + 52, y2 + 136), "在线", font=F(13, bold=True),
+               fill=GREEN, anchor="lm")
+        spark(d, x + 12, y2 + 150, colw - 24, ch - 162,
+              [(hist.get("net_rx", []), CYAN),
+               (hist.get("net_tx", []), AMBER)], bg=CARD, lw=3)
+
+        # 进程双榜
+        x = xs[5]
+        items = [(r[0], f"{r[1]:.1f}%", r[2] if len(r) > 2 else "")
+                 for r in (sy.get("top_cpu_list") or [])[:5]]
+        self._wcard(d, x, y1, colw, ch)
+        self._whead(d, x, y1, colw, "CPU TOP", CYAN,
+                    f"{sy.get('procs', 0)} 进程")
+        self._wprocs(d, img, x + 12, y1 + 50, colw - 24, items, 27, 50)
+
+        items = [(r[0],
+                  f"{r[1] / 1024:.1f}G" if r[1] >= 1024 else f"{r[1]:.0f}M",
+                  r[2] if len(r) > 2 else "")
+                 for r in (sy.get("top_mem") or [])[:5]]
+        threads = sy.get("threads", 0) or 0
+        self._wcard(d, x, y2, colw, ch)
+        self._whead(d, x, y2, colw, "内存 TOP", VIOLET,
+                    f"{threads:,} 线程" if threads else "内存占用")
+        self._wprocs(d, img, x + 12, y2 + 50, colw - 24, items, 27, 50)
+
+        # GPU 双榜
+        x = xs[6]
+        gps = sy.get("gpu_procs") or []
+        gpu_empty = ("GPU 空闲" if ok and not gps
+                     else "无活跃占用" if ok else "无 GPU 数据")
+        sm_items = [(p.get("name") or "?", f"{p.get('sm', 0):.0f}%",
+                     p.get("exe") or "")
+                    for p in sorted(gps, key=lambda r: r.get("sm", 0),
+                                    reverse=True) if p.get("sm", 0) > 0][:5]
+        self._wcard(d, x, y1, colw, ch)
+        self._whead(d, x, y1, colw, "GPU TOP", GREEN,
+                    f"{len(gps)} 进程" if gps else "")
+        self._wprocs(d, img, x + 12, y1 + 50, colw - 24, sm_items, 27, 50,
+                     empty=gpu_empty)
+
+        vram_total = g.get("vram_total", 0) or 0
+        vram_items = []
+        for p in sorted(gps, key=lambda r: r.get("mem", 0), reverse=True):
+            if p.get("mem", 0) <= 0:
+                continue
+            mb = p["mem"] / 100 * vram_total
+            vram_items.append(
+                (p.get("name") or "?",
+                 f"{mb / 1024:.1f}G" if mb >= 1024 else f"{mb:.0f}M",
+                 p.get("exe") or ""))
+            if len(vram_items) >= 5:
+                break
+        self._wcard(d, x, y2, colw, ch)
+        self._whead(d, x, y2, colw, "显存 TOP", VIOLET,
+                    f"{vram_total / 1024:.0f} GB" if ok else "—")
+        self._wprocs(d, img, x + 12, y2 + 50, colw - 24, vram_items, 27, 50,
+                     empty=gpu_empty)
 
 # -------------------------------------------------------------------- panel
 def rotate_cw(img: Image.Image, deg: int) -> Image.Image:

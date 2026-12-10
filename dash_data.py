@@ -38,6 +38,7 @@ def cpu_model() -> str:
 def _run(cmd: list[str], timeout: float = 2.0) -> str:
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           encoding="utf-8", errors="replace",
                            creationflags=0x08000000)   # CREATE_NO_WINDOW
         return p.stdout.strip()
     except Exception:
@@ -68,6 +69,7 @@ class Sampler:
     # -- lifecycle ---------------------------------------------------
     def start(self) -> "Sampler":
         psutil.cpu_percent(percpu=True)          # prime the counters
+        psutil.cpu_times_percent()
         self._spawn(self._loop_fast, 1.0)
         self._spawn(self._loop_gpu, 1.0)
         self._spawn(self._loop_slow, 5.0)
@@ -98,6 +100,7 @@ class Sampler:
         per = psutil.cpu_percent(percpu=True)
         total = sum(per) / len(per) if per else 0.0
         freq = psutil.cpu_freq()
+        times = psutil.cpu_times_percent()
 
         vm = psutil.virtual_memory()
         sm = psutil.swap_memory()
@@ -106,8 +109,12 @@ class Sampler:
         n = psutil.net_io_counters()
         d_read = (d.read_bytes - self._prev_disk.read_bytes) / dt if d else 0
         d_write = (d.write_bytes - self._prev_disk.write_bytes) / dt if d else 0
+        d_riops = (d.read_count - self._prev_disk.read_count) / dt if d else 0
+        d_wiops = (d.write_count - self._prev_disk.write_count) / dt if d else 0
         n_rx = (n.bytes_recv - self._prev_net.bytes_recv) / dt if n else 0
         n_tx = (n.bytes_sent - self._prev_net.bytes_sent) / dt if n else 0
+        n_rpps = (n.packets_recv - self._prev_net.packets_recv) / dt if n else 0
+        n_tpps = (n.packets_sent - self._prev_net.packets_sent) / dt if n else 0
         self._prev_disk, self._prev_net = d, n
 
         with self.lock:
@@ -118,6 +125,9 @@ class Sampler:
                 "freq_max": freq.max if freq and freq.max else 0.0,
                 "cores": len(per),
                 "model": self.cpu_name,
+                "user": times.user,
+                "system": times.system,
+                "idle": times.idle,
             }
             self.snap["mem"] = {
                 "used": vm.used, "total": vm.total, "percent": vm.percent,
@@ -126,10 +136,14 @@ class Sampler:
                 "swap_pct": sm.percent,
             }
             self.snap["disk"] = {**self.snap.get("disk", {}),
-                                 "read": d_read, "write": d_write}
+                                 "read": d_read, "write": d_write,
+                                 "read_iops": d_riops, "write_iops": d_wiops}
             self.snap["net"] = {
                 **self.snap.get("net", {}),
                 "rx": n_rx, "tx": n_tx,
+                "rx_pps": n_rpps, "tx_pps": n_tpps,
+                "errors": (n.errin + n.errout) if n else 0,
+                "drops": (n.dropin + n.dropout) if n else 0,
                 "rx_total": n.bytes_recv if n else 0,
                 "tx_total": n.bytes_sent if n else 0,
             }
@@ -146,12 +160,13 @@ class Sampler:
         out = _run(["nvidia-smi",
                     "--query-gpu=name,utilization.gpu,temperature.gpu,"
                     "memory.used,memory.total,power.draw,power.limit,"
-                    "clocks.sm,clocks.max.sm",
+                    "clocks.sm,clocks.max.sm,fan.speed,clocks.mem,"
+                    "driver_version",
                     "--format=csv,noheader,nounits"])
         gpu = {"ok": False}
         if out:
             parts = [p.strip() for p in out.splitlines()[0].split(",")]
-            if len(parts) >= 9:
+            if len(parts) >= 12:
                 def f(x):
                     try:
                         return float(x)
@@ -168,6 +183,9 @@ class Sampler:
                     "power_limit": f(parts[6]),
                     "clock": f(parts[7]),
                     "clock_max": f(parts[8]),
+                    "fan": f(parts[9]),
+                    "mem_clock": f(parts[10]),
+                    "driver": parts[11],
                 }
                 self.gpu_name = parts[0]
         with self.lock:
@@ -175,7 +193,55 @@ class Sampler:
             self._hist["gpu"].append(gpu.get("util", 0.0) if gpu.get("ok") else 0.0)
             self.snap["hist"] = {k: list(v) for k, v in self._hist.items()}
 
+    def _gpu_procs(self) -> list[dict]:
+        """pmon 给出每个进程的 SM / 显存占用百分比，不依赖管理员权限。"""
+        out = _run(["nvidia-smi", "pmon", "-c", "1"], timeout=4.0)
+        merged: dict[str, dict] = {}
+        seen: set[int] = set()
+        for line in out.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            p = line.split()
+            if len(p) < 6:
+                continue
+            try:
+                pid = int(p[1])
+            except ValueError:
+                continue
+            if pid in seen:
+                continue
+            seen.add(pid)
+            try:
+                sm = float(p[3])
+            except ValueError:
+                sm = 0.0
+            try:
+                mem = float(p[4])
+            except ValueError:
+                mem = 0.0
+            if sm <= 0 and mem <= 0:
+                continue
+            try:
+                proc = psutil.Process(pid)
+                name = proc.name()
+                exe = proc.exe()
+            except Exception:
+                name = p[-1]
+                exe = ""
+            name = name.replace(".exe", "")
+            row = merged.setdefault(name, {"name": name, "sm": 0.0,
+                                           "mem": 0.0, "exe": exe})
+            if not row["exe"]:
+                row["exe"] = exe
+            row["sm"] += sm
+            row["mem"] += mem
+        rows = sorted(merged.values(), key=lambda r: (r["sm"], r["mem"]),
+                      reverse=True)
+        return rows
+
     def _loop_slow(self) -> None:
+        gpu_procs = self._gpu_procs()
         parts = []
         for p in psutil.disk_partitions(all=False):
             if "cdrom" in (p.opts or "") or not p.fstype:
@@ -190,6 +256,7 @@ class Sampler:
         parts.sort(key=lambda x: x["letter"])
 
         procs = len(psutil.pids())
+        threads = 0
         top_name, top_cpu = "-", 0.0
         ncores = psutil.cpu_count(logical=True) or 1
         tops: list[tuple[int, str]] = []
@@ -203,31 +270,48 @@ class Sampler:
                 pass
             time.sleep(0.25)
             self._proc_cpu_primed = True
-        for p in psutil.process_iter(["name", "cpu_percent", "memory_info"]):
+        for p in psutil.process_iter(["name", "cpu_percent", "memory_info",
+                                      "num_threads"]):
             try:
                 nm = (p.info["name"] or "?").lower()
                 if nm in ("system idle process", "idle", "system"):
                     continue
+                threads += p.info.get("num_threads") or 0
+                name = p.info["name"] or "?"
                 c = (p.info["cpu_percent"] or 0.0) / ncores   # % of whole machine
                 if c > top_cpu:
-                    top_cpu, top_name = c, p.info["name"] or "?"
+                    top_cpu, top_name = c, name
                 if c > 0:
-                    tops_cpu.append((c, p.info["name"] or "?"))
+                    tops_cpu.append((c, name, p.pid))
                 rss = p.info.get("memory_info").rss if p.info.get("memory_info") else 0
                 if rss:
-                    tops.append((rss, p.info["name"] or "?"))
+                    tops.append((rss, name, p.pid))
             except Exception:
                 continue
-        tops.sort(reverse=True)
-        tops_cpu.sort(reverse=True)
-        top_mem = [(n.replace(".exe", ""), r / 2**20) for r, n in tops[:4]]
-        top_cpu_list = [(n.replace(".exe", ""), c) for c, n in tops_cpu[:4]]
+        tops.sort(key=lambda x: x[0], reverse=True)
+        tops_cpu.sort(key=lambda x: x[0], reverse=True)
+
+        def exe_of(pid: int) -> str:
+            try:
+                return psutil.Process(pid).exe()
+            except Exception:
+                return ""
+
+        top_mem = [(n.replace(".exe", ""), r / 2**20, exe_of(pid))
+                   for r, n, pid in tops[:6]]
+        top_cpu_list = [(n.replace(".exe", ""), c, exe_of(pid))
+                        for c, n, pid in tops_cpu[:6]]
 
         try:
-            link = max((st.speed for st in psutil.net_if_stats().values()
-                        if st.isup and st.speed and st.speed > 0), default=0)
+            st = max((x for x in psutil.net_if_stats().values()
+                      if x.isup and x.speed and x.speed > 0),
+                     key=lambda x: x.speed, default=None)
+            link = st.speed if st else 0
+            mtu = st.mtu if st else 0
+            duplex = {0: "未知", 1: "半双工",
+                      2: "全双工"}.get(getattr(st, "duplex", 0), "未知") if st else ""
         except Exception:
-            link = 0
+            link, mtu, duplex = 0, 0, ""
 
         boot = psutil.boot_time()
         try:
@@ -243,9 +327,11 @@ class Sampler:
             osname = "-"
         with self.lock:
             self.snap["disk"]["volumes"] = parts
-            self.snap["net"] = {**self.snap.get("net", {}), "link": link}
+            self.snap["net"] = {**self.snap.get("net", {}), "link": link,
+                                "mtu": mtu, "duplex": duplex}
             self.snap["sys"] = {
                 "procs": procs,
+                "threads": threads,
                 "uptime": time.time() - boot,
                 "boot": boot,
                 "res": res,
@@ -254,6 +340,7 @@ class Sampler:
                 "top_cpu": top_cpu,
                 "top_cpu_list": top_cpu_list,
                 "top_mem": top_mem,
+                "gpu_procs": gpu_procs,
                 "host": self.host,
             }
             try:
